@@ -27,28 +27,33 @@ jobs:
             dpkg-dev dwarves fakeroot flex kmod libelf-dev libncurses-dev \
             libssl-dev python3 rsync xz-utils zstd
 
-      - name: Resolve linux-source-6.12 from Debian trixie index
+      - name: Resolve current linux-source-6.12 from Debian trixie indexes
         id: source
         run: |
           set -euo pipefail
-          index_url="https://deb.debian.org/debian/dists/trixie/main/binary-all/Packages.xz"
-          curl -fsSL "$index_url" -o Packages.xz
           python3 - <<'PY'
           import lzma
           import os
+          import re
           import sys
+          import urllib.request
 
+          # A trixie system sees trixie, trixie-updates and trixie-security;
+          # the newest linux-source-6.12 across them is the current one.
+          sources = [
+              ("trixie", "https://deb.debian.org/debian/dists/trixie/main/binary-all/Packages.xz", "https://deb.debian.org/debian"),
+              ("trixie-updates", "https://deb.debian.org/debian/dists/trixie-updates/main/binary-all/Packages.xz", "https://deb.debian.org/debian"),
+              ("trixie-security", "https://deb.debian.org/debian-security/dists/trixie-security/main/binary-all/Packages.xz", "https://deb.debian.org/debian-security"),
+          ]
           wanted = {"Version", "Filename", "SHA256", "Size"}
-          package = {}
-          found = None
 
-          with lzma.open("Packages.xz", "rt", encoding="utf-8", errors="replace") as index:
+          def parse_index(index):
+              package = {}
               for raw_line in index:
                   line = raw_line.rstrip("\n")
                   if not line:
                       if package.get("Package") == "linux-source-6.12":
-                          found = package
-                          break
+                          return package
                       package = {}
                       continue
                   if line[0] in " \t":
@@ -56,32 +61,65 @@ jobs:
                   key, sep, value = line.partition(": ")
                   if sep:
                       package[key] = value.strip()
-          if found is None and package.get("Package") == "linux-source-6.12":
-              found = package
-          if found is None:
-              sys.exit("linux-source-6.12 not found in Debian trixie index")
-          missing = sorted(wanted - found.keys())
-          if missing:
-              sys.exit(f"Missing fields in Debian index entry: {', '.join(missing)}")
+              return package if package.get("Package") == "linux-source-6.12" else None
+
+          def version_key(version):
+              epoch, sep, rest = version.partition(":")
+              if not sep:
+                  epoch, rest = "0", version
+              upstream, sep, revision = rest.rpartition("-")
+              if not sep:
+                  upstream, revision = rest, "0"
+              def parts(text):
+                  return tuple(
+                      (0, int(chunk), "") if chunk.isdigit() else (1, 0, chunk)
+                      for chunk in re.findall(r"\d+|\D+", text)
+                  )
+              return (int(epoch), parts(upstream), parts(revision))
+
+          candidates = []
+          for suite, index_url, base_url in sources:
+              print(f"Reading {suite} index: {index_url}")
+              with urllib.request.urlopen(index_url, timeout=60) as response:
+                  with lzma.open(response, "rt", encoding="utf-8", errors="replace") as index:
+                      found = parse_index(index)
+              if found is None:
+                  print(f"  linux-source-6.12 not in {suite}")
+                  continue
+              missing = sorted(wanted - found.keys())
+              if missing:
+                  sys.exit(f"Missing fields in {suite} index entry: {', '.join(missing)}")
+              found["_suite"] = suite
+              found["_base_url"] = base_url
+              candidates.append(found)
+              print(f"  linux-source-6.12 {found['Version']} ({found['Filename']})")
+
+          if not candidates:
+              sys.exit("linux-source-6.12 not found in any Debian trixie index")
+          found = max(candidates, key=lambda package: version_key(package["Version"]))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"version={found['Version']}\n")
               output.write(f"filename={found['Filename']}\n")
               output.write(f"sha256={found['SHA256']}\n")
               output.write(f"size={found['Size']}\n")
-          print(f"linux-source-6.12 {found['Version']}")
+              output.write(f"suite={found['_suite']}\n")
+              output.write(f"base_url={found['_base_url']}\n")
+          print(f"Selected linux-source-6.12 {found['Version']} from {found['_suite']}")
           print(f"Filename: {found['Filename']}")
           print(f"SHA256: {found['SHA256']}")
           PY
 
       - name: Download and verify linux-source-6.12
         env:
+          SOURCE_BASE_URL: ${{ steps.source.outputs.base_url }}
           SOURCE_FILENAME: ${{ steps.source.outputs.filename }}
           SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
+          SOURCE_SUITE: ${{ steps.source.outputs.suite }}
           SOURCE_VERSION: ${{ steps.source.outputs.version }}
         run: |
           set -euo pipefail
-          echo "Downloading linux-source-6.12 ${SOURCE_VERSION}"
-          curl -fsSL "https://deb.debian.org/debian/${SOURCE_FILENAME}" -o linux-source-6.12.deb
+          echo "Downloading linux-source-6.12 ${SOURCE_VERSION} from ${SOURCE_SUITE}"
+          curl -fsSL "${SOURCE_BASE_URL}/${SOURCE_FILENAME}" -o linux-source-6.12.deb
           printf '%s  %s\n' "${SOURCE_SHA256}" "linux-source-6.12.deb" | sha256sum --check --strict -
           mkdir -p linux-source-pkg
           dpkg-deb -x linux-source-6.12.deb linux-source-pkg
@@ -124,7 +162,7 @@ jobs:
           {
             echo "### nep2 kernel build"
             echo
-            echo "- Debian source: linux-source-6.12 ${{ steps.source.outputs.version }}"
+            echo "- Debian source: linux-source-6.12 ${{ steps.source.outputs.version }} (${{ steps.source.outputs.suite }})"
             echo "- Source SHA256: \`${{ steps.source.outputs.sha256 }}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
