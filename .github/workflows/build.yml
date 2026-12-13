@@ -1,0 +1,44 @@
+name: Build kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev dwarves debhelper dpkg-dev rsync kmod cpio xz-utils curl
+
+      - name: Download Debian linux-source-6.12
+        run: |
+          set -euo pipefail
+          curl -fsSL https://deb.debian.org/debian/dists/trixie/main/binary-all/Packages.xz -o Packages.xz
+          xz -dc Packages.xz > Packages
+          deb_path="$(awk '/^Package: linux-source-6.12$/,/^$/' Packages | awk '/^Filename:/ {print $2; exit}')"
+          test -n "$deb_path"
+          curl -fsSL "https://deb.debian.org/debian/$deb_path" -o linux-source-6.12.deb
+          mkdir -p linux-source-pkg
+          dpkg-deb -x linux-source-6.12.deb linux-source-pkg
+          tar -xf linux-source-pkg/usr/src/linux-source-6.12.tar.xz
+
+      - name: Configure kernel
+        run: |
+          cp config-nep2 linux-source-6.12/.config
+          make -C linux-source-6.12 olddefconfig
+
+      - name: Build kernel deb packages
+        run: |
+          make -C linux-source-6.12 -j"$(nproc)" bindeb-pkg LOCALVERSION=-nep2
+
+      - name: Upload kernel deb packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: nep-kernel-debs
+          path: "*.deb"
+          if-no-files-found: error
