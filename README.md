@@ -49,3 +49,20 @@ sudo reboot
 
 - BBRv3（XanMod 补丁）、TCP Brutal 内建（per-socket 启用）、UDP 优化、-O3 -mtune=znver3
 - 实测启动 5.1s，下载 96-98 MB/s
+
+## install.sh 一键安装 + Brutal 自动测速
+
+```bash
+# 1) 装内核（本地 deb / URL / GitHub Release 自动找；保留旧内核 grub 回滚）
+sudo ./install.sh ./linux-image-*-nep2_*.deb
+sudo reboot
+# 2) 重启后自动测速并应用 Brutal 参数
+sudo ./install.sh brutal
+# 可选：直接写进 sing-box 配置（自动备份）
+sudo ./install.sh brutal --apply-sing-box /etc/sing-box/config.json
+./install.sh status
+```
+
+- 测速：Cloudflare 上下行多轮中位数 × 0.9 安全系数，并受 egress tc htb/tbf 限速上限约束，不超发；下行源不可用时用上行估算并警告，可 `--up-mbps/--down-mbps` 手动覆盖。
+- Brutal 是 per-socket 参数，**不能设为系统默认拥塞**（无参数会限到 ~1Mbps）；脚本保持默认 bbr(v3)+fq，把测速结果写到 `/etc/nep-kernel/brutal.env` 和 `brutal-sing-box.json`（sing-box `multiplex.brutal`，per-connection，只适合 mux）。
+- Ciallo 实测（2026-12-13）：上行中位 319Mbps，tc 上限 360Mbps，应用 up/down=287Mbps，brutal socket 验证通过。
