@@ -63,6 +63,6 @@ sudo ./install.sh brutal --apply-sing-box /etc/sing-box/config.json
 ./install.sh status
 ```
 
-- 测速：Cloudflare 上下行多轮中位数 × 0.9 安全系数，并受 egress tc htb/tbf 限速上限约束，不超发；下行源不可用时用上行估算并警告，可 `--up-mbps/--down-mbps` 手动覆盖。
+- 测速：Cloudflare 3 轮，下行 50MB 取最大值 × 0.9（100MB 会被 CF 严重低估，Ciallo 实测 59–134 vs 50MB 的 ~780Mbps）；上行取中位数 × 0.9，但检测到 egress tc htb/tbf 限速上限时 `up_mbps` 直接贴上限 × 0.95（测速 × 0.9 会把已贴近上限的链路压慢约 30%）。下行源不可用时用上行估算并警告，可 `--up-mbps/--down-mbps` 手动覆盖。
 - Brutal 是 per-socket 参数，**不能设为系统默认拥塞**（无参数会限到 ~1Mbps）；脚本保持默认 bbr(v3)+fq，把测速结果写到 `/etc/nep-kernel/brutal.env` 和 `brutal-sing-box.json`（sing-box `multiplex.brutal`，per-connection，只适合 mux）。
-- Ciallo 实测（2026-12-13）：上行中位 319Mbps，tc 上限 360Mbps，应用 up/down=287Mbps，brutal socket 验证通过。
+- Ciallo 实测（2026-12-13 修复后）：下行三轮 614/779/715 取 max 779，上行中位 271，tc 上限 360，应用 up=342 / down=701Mbps；同条件交替 Python 上传 30MB：brutal@342 为 282/273Mbps，BBRv3 为 239/243Mbps。
