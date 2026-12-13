@@ -5,10 +5,29 @@
 # Usage:
 #   ./install.sh [kernel.deb|https://.../kernel.deb]   # install kernel (default)
 #   ./install.sh install [--reboot] [deb|url]
-#   ./install.sh brutal [--rounds N] [--up-mbps N] [--down-mbps N] [--apply-sing-box cfg]
+#   ./install.sh confirm [kernel-version]  # after a successful trial boot:
+#                                          # make the running (or given) kernel
+#                                          # the permanent grub default
+#   ./install.sh brutal [--rounds N] [--up-mbps N] [--down-mbps N]
+#                       [--apply-sing-box cfg]
 #   ./install.sh status
 #
-# Env: DEB_URL=...  ASSUME_YES=1  SAFETY=0.9 (brutal rate = measured * SAFETY)
+# Trial boot: install does NOT make the new kernel the permanent default.
+# It sets GRUB_DEFAULT=saved (saved entry = currently running old kernel),
+# writes panic=10, and uses grub-reboot so the NEXT boot only tries the new
+# kernel once. If it panics, panic=10 reboots back into the old saved
+# default. After the new kernel boots fine, run:  ./install.sh confirm
+# to make it the permanent default (grub-set-default).
+#
+# Env: DEB_URL=...          https URL or local path (http:// is refused)
+#      DEB_SHA256=<hex>     expected sha256 of the deb (or put a same-name
+#                           <deb>.sha256 file next to a local deb)
+#      ASSUME_YES=1         auto-yes for ordinary prompts (NOT for unknown /
+#                           unverifiable root disk: that needs FORCE=1)
+#      FORCE=1              override dangerous checks (unknown root disk,
+#                           missing grub, no virtio devices)
+#      SAFETY=0.9           brutal rate = measured * SAFETY (manual
+#                           --up-mbps/--down-mbps overrides are used as-is)
 #
 # Brutal note: NEVER set brutal as system default congestion control.
 # Without per-socket TCP_BRUTAL_PARAMS it limits connections to ~1 Mbps
@@ -28,18 +47,61 @@ DOWN_OVERRIDE=""
 UP_OVERRIDE=""
 REBOOT=0
 SING_BOX_CONFIG=""
+OLD_KERNEL=""
+INSTALL_PKG=""
+GRUB_BAK=""
 
-log()  { printf '[nep-kernel] %s\n' "$*"; }
+# log MUST go to stderr: find_deb's stdout is captured as the deb path,
+# so any stdout logging pollutes $deb and breaks URL/Release installs.
+log()  { printf '[nep-kernel] %s\n' "$*" >&2; }
 warn() { printf '[nep-kernel] WARN: %s\n' "$*" >&2; }
 die()  { printf '[nep-kernel] ERROR: %s\n' "$*" >&2; exit 1; }
 
 need_root() { [ "$(id -u)" = 0 ] || die "run as root (sudo $0 $*)"; }
 
-confirm() {
+ask_confirm() {
   [ "${ASSUME_YES:-0}" = 1 ] && return 0
   [ -t 0 ] || die "non-interactive shell; set ASSUME_YES=1 to proceed"
   local ans; read -r -p "$1 [y/N] " ans
   case "$ans" in y|Y|yes|YES) ;; *) die "aborted";; esac
+}
+
+# Dangerous paths (unknown root disk etc.) are NOT auto-approved by
+# ASSUME_YES: a batch run must not silently brick a box. FORCE=1 is the
+# explicit opt-in; interactively the user can still say yes.
+confirm_dangerous() {
+  if [ "${FORCE:-0}" = 1 ]; then
+    warn "FORCE=1: proceeding despite: $1"
+    return 0
+  fi
+  [ "${ASSUME_YES:-0}" = 1 ] && \
+    warn "ASSUME_YES does not auto-approve this; set FORCE=1 if you really mean it."
+  [ -t 0 ] || die "refusing non-interactively: $1 (set FORCE=1 to override)"
+  local ans; read -r -p "$1 [y/N] " ans
+  case "$ans" in y|Y|yes|YES) ;; *) die "aborted";; esac
+}
+
+is_pos_int() { case "$1" in ''|*[!0-9]*) return 1;; *) [ "$1" -gt 0 ];; esac; }
+
+# ---------- secure boot ----------
+# The nep kernel is unsigned (no trusted keys), so with Secure Boot on
+# grub/shim will refuse to load it. Detect and stop before touching dpkg.
+check_secure_boot() {
+  if command -v mokutil >/dev/null 2>&1; then
+    if mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'; then
+      die "Secure Boot is ENABLED and this kernel is unsigned: it will not boot. Disable Secure Boot in firmware, or sign the kernel+modules and enroll the MOK, then rerun."
+    fi
+    return 0
+  fi
+  # EFI variable fallback: SecureBoot-<guid>, 4 attr bytes + 1 value byte
+  local f v
+  for f in /sys/firmware/efi/efivars/SecureBoot-*; do
+    [ -e "$f" ] || continue
+    v="$(od -An -tu1 -j4 -N1 "$f" 2>/dev/null | tr -d ' ')"
+    if [ "$v" = 1 ]; then
+      die "Secure Boot is ENABLED (EFI SecureBoot variable) and this kernel is unsigned: it will not boot. Disable Secure Boot in firmware, or sign the kernel+modules and enroll the MOK, then rerun."
+    fi
+  done
 }
 
 # ---------- kernel install ----------
@@ -47,34 +109,84 @@ find_deb() {
   local src="${1:-${DEB_URL:-}}"
   if [ -n "$src" ]; then
     case "$src" in
-      http://*|https://*)
+      http://*)
+        die "refusing plain http:// deb URL (no integrity, MITM = root RCE): $src -- use https:// or a local file";;
+      https://*)
         local tmp; tmp="$(mktemp -d)/kernel.deb"
         log "downloading $src"
-        curl -fL --retry 3 -o "$tmp" "$src" || die "download failed: $src"
+        curl -fL --proto '=https' --retry 3 -o "$tmp" "$src" || die "download failed: $src"
         echo "$tmp"; return;;
       *) [ -f "$src" ] || die "deb not found: $src"; echo "$src"; return;;
     esac
   fi
-  # local deb next to the script / cwd
-  local f
-  f="$(ls -t ./linux-image-*-nep*.deb "$(dirname "$0")"/linux-image-*-nep*.deb 2>/dev/null | head -1 || true)"
-  if [ -n "$f" ]; then echo "$f"; return; fi
+  # local deb next to the script / cwd (newest by mtime, no word splitting)
+  local f best=""
+  shopt -s nullglob
+  for f in ./linux-image-*-nep*.deb "$(dirname "$0")"/linux-image-*-nep*.deb; do
+    if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best="$f"; fi
+  done
+  shopt -u nullglob
+  if [ -n "$best" ]; then echo "$best"; return; fi
   # GitHub Releases latest .deb asset
   log "no local deb, querying GitHub Releases ($REPO)"
   local url
-  url="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
+  url="$(curl -fsSL --proto '=https' "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
         | grep -o '"browser_download_url": *"[^"]*\.deb"' | head -1 | cut -d'"' -f4 || true)"
   if [ -n "$url" ]; then find_deb "$url"; return; fi
   die "no kernel deb found. Build one via GitHub Actions ($REPO -> Actions -> Build kernel), download the artifact, then: $0 ./linux-image-*-nep2_*.deb  (or pass a URL / set DEB_URL)"
 }
 
+# sha256: DEB_SHA256 env wins, else same-name <deb>.sha256 file
+# (sha256sum format or a bare hash). No checksum available -> warn+confirm.
+verify_deb_checksum() { # deb
+  local deb="$1" expected="" actual
+  if [ -n "${DEB_SHA256:-}" ]; then
+    expected="$(printf '%s' "$DEB_SHA256" | tr 'A-F' 'a-f' | tr -d '[:space:]')"
+  elif [ -f "$deb.sha256" ]; then
+    expected="$(grep -oiE '[0-9a-f]{64}' "$deb.sha256" | head -1 | tr 'A-F' 'a-f' || true)"
+    [ -n "$expected" ] || die "$deb.sha256 exists but contains no sha256 hash"
+    log "checksum source: $deb.sha256"
+  fi
+  if [ -z "$expected" ]; then
+    warn "no sha256 for $deb (set DEB_SHA256 or provide $deb.sha256)."
+    warn "installing an unverified kernel deb as root: a tampered deb = full compromise."
+    ask_confirm "Install without checksum verification?"
+    return 0
+  fi
+  case "$expected" in *[!0-9a-f]*|'') die "DEB_SHA256 is not a sha256 hex string: $expected";; esac
+  [ "${#expected}" = 64 ] || die "DEB_SHA256 must be 64 hex chars (got ${#expected})"
+  command -v sha256sum >/dev/null || die "sha256sum not found; cannot verify deb"
+  actual="$(sha256sum "$deb" | awk '{print $1}')"
+  [ "$actual" = "$expected" ] || die "sha256 mismatch for $deb: expected $expected, got $actual. Refusing to install."
+  log "sha256 OK: $actual"
+}
 
-# ---------- root disk driver check ----------
-# The trimmed kernel only guarantees virtio-blk + virtio-scsi root disks.
-# Installing a kernel without the root disk driver = unbootable box
-# (gouyun lesson: /dev/sda1 via virtio-scsi, old nep2 had SCSI cut).
-# Verify against the config shipped inside the deb (/boot/config-*),
-# not just "some virtio device exists" (virtio_net alone proves nothing).
+check_deb_arch() { # deb
+  local arch; arch="$(dpkg-deb -f "$1" Architecture 2>/dev/null || true)"
+  [ -n "$arch" ] || die "cannot read Architecture from $1 (not a valid deb?)"
+  [ "$arch" = amd64 ] || die "deb architecture is $arch, need amd64: $1"
+}
+
+check_boot_space() { # deb [bootdir]
+  local deb="$1" bootdir="${2:-/boot}" need_kb avail_kb inst_kb deb_kb
+  inst_kb="$(dpkg-deb -f "$deb" Installed-Size 2>/dev/null || true)"
+  is_pos_int "${inst_kb:-0}" || inst_kb=0
+  deb_kb=$(( ( $(stat -c %s "$deb") + 1023 ) / 1024 ))
+  # installed files + 64MiB headroom for the generated initramfs
+  need_kb=$(( (inst_kb > deb_kb ? inst_kb : deb_kb) + 65536 ))
+  avail_kb="$(df -Pk "$bootdir" | awk 'NR==2{print $4}')"
+  is_pos_int "${avail_kb:-0}" || die "cannot determine free space on $bootdir"
+  log "$bootdir free: $((avail_kb/1024))MiB, need ~$((need_kb/1024))MiB (kernel + initramfs headroom)"
+  [ "$avail_kb" -ge "$need_kb" ] || \
+    die "not enough space on $bootdir: free $((avail_kb/1024))MiB < need ~$((need_kb/1024))MiB. Remove old kernels first (apt autoremove / dpkg --purge linux-image-<old>)."
+}
+
+# ---------- root disk + NIC driver check ----------
+# The trimmed kernel only guarantees virtio-blk + virtio-scsi root disks
+# and a virtio NIC. Installing a kernel without the root disk driver =
+# unbootable box; without the NIC driver = boots but no network (remote
+# brick all the same). Verify against the config shipped inside the deb
+# (/boot/config-*), not just "some virtio device exists".
 root_disk_info() { # echoes "disk fstype driver" e.g. "sda ext4 virtio_scsi"
   local src disk fstype drv=""
   src="$(findmnt -no SOURCE / 2>/dev/null | head -1)"
@@ -103,8 +215,7 @@ EOF
       else
         warn "root disk /dev/$disk is SCSI/SATA via '${drv:-unknown}', not virtio-scsi."
         warn "this kernel drops physical ATA/SCSI HBA drivers; reboot may not find root."
-        confirm "Install anyway (you have console/rollback)?"
-        return 0
+        confirm_dangerous "Install anyway (you have console/rollback)?"
       fi ;;
     nvme*)
       need="BLK_DEV_NVME"
@@ -113,8 +224,7 @@ EOF
     mmcblk*) need="MMC" ;;
     *)
       warn "unrecognised root disk type /dev/$disk; cannot verify driver support."
-      confirm "Install anyway (you have console/rollback)?"
-      return 0 ;;
+      confirm_dangerous "Install anyway (you have console/rollback)?" ;;
   esac
   case "$fstype" in
     ext2|ext3|ext4) need="$need EXT4_FS" ;;
@@ -122,65 +232,213 @@ EOF
     btrfs) need="$need BTRFS_FS" ;;
     f2fs)  need="$need F2FS_FS" ;;
   esac
+  # NIC: without these built in the box boots with no network.
+  need="$need VIRTIO_NET VIRTIO_PCI PCI"
   cfg="$(dpkg-deb --fsys-tarfile "$deb" 2>/dev/null \
         | tar -xO --wildcards './boot/config-*' 2>/dev/null || true)"
   if [ -z "$cfg" ]; then
-    warn "no /boot/config-* inside deb; cannot verify root disk driver ($need)."
-    confirm "Install anyway (you have console/rollback)?"
+    warn "no /boot/config-* inside deb; cannot verify root disk / NIC drivers ($need)."
+    confirm_dangerous "Install anyway (you have console/rollback)?"
     return 0
   fi
   for o in $need; do
-    # must be built-in (=y): root disk is needed before modules load,
-    # unless initramfs carries it -- do not rely on that.
+    # must be built-in (=y): root disk + NIC are needed before/without
+    # relying on initramfs module loading.
     printf '%s\n' "$cfg" | grep -qx "CONFIG_${o}=y" || missing="$missing CONFIG_${o}"
   done
   if [ -n "$missing" ]; then
-    die "kernel in $deb lacks built-in root disk support:$missing (root=/dev/$disk driver=${drv:-?}). Refusing to install; rebuild with those =y (config-nep2 now ships SCSI_VIRTIO+BLK_DEV_SD) or pick another deb."
+    die "kernel in $deb lacks built-in root disk / NIC support:$missing (root=/dev/$disk driver=${drv:-?}). Refusing to install; rebuild with those =y (config-nep2 ships SCSI_VIRTIO+BLK_DEV_SD+VIRTIO_NET+VIRTIO_PCI+PCI) or pick another deb."
   fi
-  log "root disk driver check OK (built-in:$need)"
+  log "root disk + NIC driver check OK (built-in:$need)"
+}
+
+# ---------- grub: panic=10, saved default, one-time trial boot ----------
+# Patch /etc/default/grub (or $1): GRUB_DEFAULT=saved and panic=10 in
+# GRUB_CMDLINE_LINUX_DEFAULT. Handles the key being missing, commented
+# out, single-quoted, double-quoted or unquoted. Any failure is fatal:
+# silently booting without panic=10 / saved default breaks rollback.
+patch_grub_defaults() { # [grub-default-file]
+  local f="${1:-/etc/default/grub}"
+  [ -f "$f" ] || die "no $f: cannot set GRUB_DEFAULT=saved / panic=10 (not a grub system?)"
+  if grep -q '^GRUB_DEFAULT=' "$f"; then
+    sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=saved/' "$f" \
+      || die "failed to set GRUB_DEFAULT=saved in $f"
+  else
+    printf '\nGRUB_DEFAULT=saved\n' >> "$f" \
+      || die "failed to append GRUB_DEFAULT=saved to $f"
+  fi
+  if grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=' "$f"; then
+    if grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=.*panic=' "$f"; then
+      sed -i -E "/^GRUB_CMDLINE_LINUX_DEFAULT=/s/panic=[^ \"']*/panic=10/" "$f" \
+        || die "failed to set panic=10 in $f"
+    elif grep -q '^GRUB_CMDLINE_LINUX_DEFAULT="' "$f"; then
+      sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 panic=10"/' "$f" \
+        || die "failed to add panic=10 to $f"
+    elif grep -q "^GRUB_CMDLINE_LINUX_DEFAULT='" "$f"; then
+      sed -i "s/^\\(GRUB_CMDLINE_LINUX_DEFAULT='[^']*\\)'/\\1 panic=10'/" "$f" \
+        || die "failed to add panic=10 to $f"
+    else
+      sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=\([^[:space:]#]*\)/GRUB_CMDLINE_LINUX_DEFAULT="\1 panic=10"/' "$f" \
+        || die "failed to add panic=10 to $f"
+    fi
+  else
+    printf 'GRUB_CMDLINE_LINUX_DEFAULT="panic=10"\n' >> "$f" \
+      || die "failed to append GRUB_CMDLINE_LINUX_DEFAULT to $f"
+  fi
+  grep -qx 'GRUB_DEFAULT=saved' "$f" \
+    || die "GRUB_DEFAULT=saved not in effect in $f after patching (backup: ${GRUB_BAK:-none}); refusing to continue"
+  grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=.*panic=10' "$f" \
+    || die "panic=10 not in effect in $f after patching (backup: ${GRUB_BAK:-none}); refusing to continue"
+}
+
+# Echo a grub entry spec (menuentry id if present, else title) for a
+# kernel version, skipping recovery entries. $2 = grub.cfg path.
+grub_entry_for() { # version [grub.cfg]
+  local ver="$1" cfg="${2:-/boot/grub/grub.cfg}" line title id
+  [ -f "$cfg" ] || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      *menuentry*"$ver"*) ;;
+      *) continue;;
+    esac
+    case "$line" in *recovery*) continue;; esac
+    id=""; title=""
+    if [[ "$line" =~ menuentry_id_option[[:space:]]+\'([^\']+)\' ]]; then
+      id="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$line" =~ menuentry[[:space:]]+\'([^\']+)\' ]]; then
+      title="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ menuentry[[:space:]]+\"([^\"]+)\" ]]; then
+      title="${BASH_REMATCH[1]}"
+    fi
+    if [ -n "$id" ]; then echo "$id"; return 0; fi
+    if [ -n "$title" ]; then echo "$title"; return 0; fi
+  done < "$cfg"
+  return 1
+}
+
+rollback_hint() {
+  warn "install failed. Rollback: the old kernel (${OLD_KERNEL:-unknown}) is still the saved grub default and no trial boot was armed, so a reboot returns to it."
+  [ -n "$INSTALL_PKG" ] && warn "  remove partial package:  dpkg --remove $INSTALL_PKG ; apt-get -f install"
+  [ -n "$GRUB_BAK" ] && warn "  restore grub defaults:   cp -a $GRUB_BAK /etc/default/grub && update-grub"
 }
 
 cmd_install() {
-  need_root install
   local src=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --reboot) REBOOT=1; shift;;
       --yes) ASSUME_YES=1; shift;;
-      *) src="$1"; shift;;
+      --*) die "unknown arg: $1";;
+      *) [ -z "$src" ] || die "multiple deb sources given: $src and $1"
+         src="$1"; shift;;
     esac
   done
+  need_root install
   [ "$(uname -m)" = x86_64 ] || die "amd64 only (got $(uname -m))"
   command -v dpkg >/dev/null || die "dpkg not found; Debian/Ubuntu only"
+  check_secure_boot
+  OLD_KERNEL="$(uname -r)"
   if ! ls /sys/bus/virtio/devices/ >/dev/null 2>&1 || [ -z "$(ls /sys/bus/virtio/devices/ 2>/dev/null)" ]; then
     warn "no virtio devices detected. This kernel drops physical NIC/storage drivers; on bare metal you may lose network/disk."
-    confirm "Continue anyway?"
+    confirm_dangerous "Continue anyway?"
+  fi
+  if [ ! -f /etc/default/grub ] || ! command -v update-grub >/dev/null; then
+    warn "grub not detected (/etc/default/grub or update-grub missing): trial boot, saved default and panic=10 cannot be set; the new kernel may not even become bootable."
+    confirm_dangerous "Install anyway and configure the bootloader yourself?"
   fi
   local deb; deb="$(find_deb "$src")"
-  local pkg ver
-  pkg="$(dpkg-deb -f "$deb" Package)"; ver="$(dpkg-deb -f "$deb" Version)"
+  local pkg ver kver
+  pkg="$(dpkg-deb -f "$deb" Package)" || die "not a valid deb: $deb"
+  ver="$(dpkg-deb -f "$deb" Version)"
+  check_deb_arch "$deb"
+  verify_deb_checksum "$deb"
+  check_boot_space "$deb"
   check_root_disk "$deb"
-  log "installing $pkg $ver from $deb"
-  log "current kernel: $(uname -r) (kept in grub menu for rollback)"
-  confirm "Install $pkg and make it the grub default?"
+  # kernel release from the deb contents, fallback: package name suffix
+  kver="$(dpkg-deb --fsys-tarfile "$deb" 2>/dev/null | tar -tf - 2>/dev/null \
+          | sed -n 's|^\./boot/vmlinuz-||p' | head -1 || true)"
+  [ -n "$kver" ] || kver="${pkg#linux-image-}"
+  log "installing $pkg $ver (kernel $kver) from $deb"
+  log "current kernel: $OLD_KERNEL (stays the saved grub default for rollback)"
+  ask_confirm "Install $pkg and trial-boot it once on next reboot (grub-reboot)?"
   mkdir -p "$STATE_DIR"
-  [ -f /etc/default/grub ] && cp -a /etc/default/grub "$STATE_DIR/grub.bak.$(date +%Y%m%d%H%M%S)"
-  dpkg -i "$deb"
-  # default to newest entry, keep old kernels selectable; auto-reboot on panic
   if [ -f /etc/default/grub ]; then
-    sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=0/' /etc/default/grub
-    grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=.*panic=' /etc/default/grub \
-      || sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 panic=10"/' /etc/default/grub
+    GRUB_BAK="$STATE_DIR/grub.bak.$(date +%Y%m%d%H%M%S)"
+    cp -a /etc/default/grub "$GRUB_BAK"
+    patch_grub_defaults /etc/default/grub
+    log "grub: GRUB_DEFAULT=saved, panic=10 (backup: $GRUB_BAK)"
   fi
-  command -v update-grub >/dev/null && update-grub
-  log "installed. Old kernels remain in the grub menu (rollback: pick the old entry at boot)."
-  log "after reboot run: $0 brutal   # speedtest + apply Brutal params"
+  INSTALL_PKG="$pkg"
+  trap rollback_hint ERR
+  if ! dpkg -i "$deb"; then
+    trap - ERR
+    rollback_hint
+    die "dpkg -i failed for $deb"
+  fi
+  if command -v update-grub >/dev/null; then
+    if ! update-grub; then
+      trap - ERR
+      rollback_hint
+      die "update-grub failed; new kernel entry may be missing from the menu"
+    fi
+  fi
+  trap - ERR
+  # Arm the one-time trial boot. Saved default = old kernel first, so a
+  # panic (panic=10) reboots back into the old kernel, not a loop.
+  local old_entry="" new_entry=""
+  old_entry="$(grub_entry_for "$OLD_KERNEL" || true)"
+  new_entry="$(grub_entry_for "$kver" || true)"
+  if command -v grub-set-default >/dev/null && [ -n "$old_entry" ]; then
+    grub-set-default "$old_entry" \
+      || warn "grub-set-default '$old_entry' failed; saved default may not be the old kernel"
+  else
+    warn "could not pin saved grub default to old kernel $OLD_KERNEL (grub-set-default or menu entry missing)"
+  fi
+  if command -v grub-reboot >/dev/null && [ -n "$new_entry" ]; then
+    if grub-reboot "$new_entry"; then
+      log "trial boot armed: next boot only -> $kver (entry: $new_entry)"
+      log "if it panics, panic=10 reboots into the old kernel $OLD_KERNEL."
+    else
+      warn "grub-reboot '$new_entry' failed: trial boot NOT armed. Next reboot boots the old saved default; pick $kver manually in the grub menu to test it."
+    fi
+  else
+    warn "grub-reboot unavailable or no grub entry found for $kver: trial boot NOT armed."
+    warn "next reboot boots the old saved default ($OLD_KERNEL); pick $kver manually in the grub menu to test it, then run: $0 confirm"
+  fi
+  log "installed. After the new kernel boots successfully, make it permanent:"
+  log "  $0 confirm        # grub-set-default $kver"
+  log "then: $0 brutal     # speedtest + apply Brutal params"
   if [ "$REBOOT" = 1 ]; then
-    confirm "Reboot now?"
+    ask_confirm "Reboot now (trial boot)?"
     reboot
   else
     log "reboot when ready: sudo reboot"
   fi
+}
+
+# After a successful trial boot: make the running (or given) kernel the
+# permanent saved grub default.
+cmd_confirm() {
+  local kver="${1:-$(uname -r)}"
+  [ $# -le 1 ] || die "usage: $0 confirm [kernel-version]"
+  need_root confirm
+  command -v grub-set-default >/dev/null \
+    || die "grub-set-default not found; cannot set the permanent default"
+  [ -f /etc/default/grub ] || die "no /etc/default/grub; not a grub system?"
+  mkdir -p "$STATE_DIR"
+  GRUB_BAK="$STATE_DIR/grub.bak.$(date +%Y%m%d%H%M%S)"
+  cp -a /etc/default/grub "$GRUB_BAK"
+  patch_grub_defaults /etc/default/grub
+  command -v update-grub >/dev/null && update-grub
+  local entry; entry="$(grub_entry_for "$kver" || true)"
+  [ -n "$entry" ] || die "no grub menu entry found for kernel $kver in /boot/grub/grub.cfg; default unchanged"
+  grub-set-default "$entry" || die "grub-set-default '$entry' failed"
+  # clear any leftover one-time entry so it cannot re-arm
+  if command -v grub-editenv >/dev/null && [ -f /boot/grub/grubenv ]; then
+    grub-editenv /boot/grub/grubenv unset next_entry 2>/dev/null || true
+  fi
+  log "confirmed: $kver is now the permanent grub default (entry: $entry, GRUB_DEFAULT=saved, panic=10 kept)"
 }
 
 # ---------- speedtest ----------
@@ -229,33 +487,89 @@ maxv() { sort -n | tail -1; }
 # htb/tbf rate cap on egress, Mbps, empty if none. Brutal must not exceed it.
 tc_cap_mbps() {
   command -v tc >/dev/null || return 0
-  tc class show dev "$(ip route show default 2>/dev/null | awk '{print $5; exit}')" 2>/dev/null \
-    | grep -oE 'rate [0-9]+[KMG]?bit' | head -1 \
-    | awk '{v=$2; sub(/bit/,"",v); u=substr(v,length(v),1);
-            if(u=="K"){sub(/K/,"",v); v/=1000} else if(u=="G"){sub(/G/,"",v); v*=1000}
-            else sub(/M/,"",v); printf "%d", v}'
+  command -v ip >/dev/null || return 0
+  local dev
+  # dev is the token after "dev" in `ip route get` output; fixed-column
+  # parsing breaks when there is no "via" (directly connected gateway).
+  dev="$(ip route get 1.1.1.1 2>/dev/null \
+         | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  [ -n "$dev" ] || dev="$(ip route show default 2>/dev/null \
+         | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  [ -n "$dev" ] || return 0
+  # smallest class rate = the binding cap (parent classes repeat it)
+  tc class show dev "$dev" 2>/dev/null \
+    | grep -oE 'rate [0-9]+(\.[0-9]+)?[KMG]?bit' \
+    | awk '{v=$2; sub(/bit$/,"",v); u=substr(v,length(v),1);
+            if(u=="K"){sub(/K$/,"",v); v/=1000}
+            else if(u=="G"){sub(/G$/,"",v); v*=1000}
+            else if(u=="M"){sub(/M$/,"",v)}
+            else v/=1000000;
+            if(min=="" || v<min) min=v}
+           END{if(min!="") printf "%d", min}'
+}
+
+# Echoes "brutal_up brutal_down". Manual overrides are used as-is
+# (no SAFETY, no tc cap): the user stated the rate they want.
+# Measured up: min(tc cap, measured max) * 0.95 when a cap exists --
+# cap alone over-sends when it sits above the real uplink (gouyun:
+# cap 1052 vs measured ~688 -> 999 generated, oversend); measured
+# median alone under-shoots (Ciallo). Without a cap: max * SAFETY.
+compute_brutal_rates() { # cap up_max down_max
+  local cap="$1" up_max="$2" down_max="$3" brutal_up brutal_down
+  if [ -n "$UP_OVERRIDE" ]; then
+    brutal_up="$UP_OVERRIDE"
+  elif [ -n "$cap" ] && [ "$cap" -gt 0 ]; then
+    brutal_up="$(awk -v c="$cap" -v m="$up_max" \
+      'BEGIN{v=(c<m?c:m)*0.95; v=int(v); if(v<1)v=1; print v}')"
+  else
+    brutal_up="$(awk -v m="$up_max" -v s="$SAFETY" \
+      'BEGIN{v=int(m*s); if(v<1)v=1; print v}')"
+  fi
+  if [ -n "$DOWN_OVERRIDE" ]; then
+    brutal_down="$DOWN_OVERRIDE"
+  else
+    brutal_down="$(awk -v m="$down_max" -v s="$SAFETY" \
+      'BEGIN{v=int(m*s); if(v<1)v=1; print v}')"
+  fi
+  echo "$brutal_up $brutal_down"
 }
 
 cmd_brutal() {
-  need_root brutal
   while [ $# -gt 0 ]; do
     case "$1" in
-      --rounds) ROUNDS="$2"; shift 2;;
-      --apply-sing-box) SING_BOX_CONFIG="$2"; shift 2;;
-      --down-mbps) DOWN_OVERRIDE="$2"; shift 2;;
-      --up-mbps) UP_OVERRIDE="$2"; shift 2;;
+      --rounds)
+        [ $# -ge 2 ] || die "--rounds requires a value"
+        is_pos_int "$2" || die "--rounds must be a positive integer (got: $2)"
+        [ "$2" -le 20 ] || die "--rounds too large (max 20, got: $2)"
+        ROUNDS="$2"; shift 2;;
+      --apply-sing-box)
+        [ $# -ge 2 ] || die "--apply-sing-box requires a config path"
+        SING_BOX_CONFIG="$2"; shift 2;;
+      --down-mbps|--down)
+        [ $# -ge 2 ] || die "$1 requires a value"
+        is_pos_int "$2" || die "$1 must be a positive integer Mbps (got: $2)"
+        DOWN_OVERRIDE="$2"; shift 2;;
+      --up-mbps|--up)
+        [ $# -ge 2 ] || die "$1 requires a value"
+        is_pos_int "$2" || die "$1 must be a positive integer Mbps (got: $2)"
+        UP_OVERRIDE="$2"; shift 2;;
       --yes) ASSUME_YES=1; shift;;
       *) die "unknown arg: $1";;
     esac
   done
+  awk -v s="$SAFETY" 'BEGIN{exit !(s>0 && s<=1)}' \
+    || die "SAFETY must be a number in (0,1] (got: $SAFETY)"
+  need_root brutal
   local avail; avail="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control)"
   case " $avail " in
     *" brutal "*) ;;
-    *) die "brutal not available (have: $avail). Boot the nep2 kernel first: $0 install <deb> && reboot";;
+    *) die "brutal not available (have: $avail). Boot the nep2 kernel first: $0 install <deb> && reboot && $0 confirm";;
   esac
   command -v curl >/dev/null || die "curl required"
   log "kernel $(uname -r), congestion available: $avail"
   log "speedtest: $ROUNDS rounds (Cloudflare), safety factor $SAFETY"
+  [ -n "$UP_OVERRIDE" ] && log "manual up override: ${UP_OVERRIDE} Mbps (used as-is, no SAFETY/cap)"
+  [ -n "$DOWN_OVERRIDE" ] && log "manual down override: ${DOWN_OVERRIDE} Mbps (used as-is, no SAFETY)"
 
   local downs="" ups="" i d u
   for i in $(seq 1 "$ROUNDS"); do
@@ -288,35 +602,20 @@ cmd_brutal() {
   cap="$(tc_cap_mbps || true)"
   [ -n "$cap" ] && [ "$cap" -gt 0 ] && log "egress tc rate cap detected: ${cap} Mbps"
 
-  # brutal up_mbps = server send rate (upload), down_mbps = server receive.
-  # brutal_up = min(tc cap, measured) * 0.95. Neither alone is safe:
-  # cap alone over-sends when the cap sits above the real uplink
-  # (gouyun: cap 1052 vs measured ~688 -> 999 generated, oversend);
-  # measured median alone under-shoots (Ciallo: median 271 -> 253, ~30%
-  # slow vs cap 360). So measured = MAX round (like download), and the
-  # cap only ever lowers it. Without a cap: measured max * SAFETY.
   local brutal_up brutal_down up_max
   up_max="$(printf '%s' "$ups" | maxv)"
   [ -n "$up_max" ] && [ "$up_max" -gt 0 ] || up_max="$up_med"
-  if [ -n "$UP_OVERRIDE" ]; then
-    brutal_up="$(awk -v m="$up_max" -v s="$SAFETY" \
-      'BEGIN{v=int(m*s); if(v<1)v=1; print v}')"
-  elif [ -n "$cap" ] && [ "$cap" -gt 0 ]; then
-    brutal_up="$(awk -v c="$cap" -v m="$up_max" \
-      'BEGIN{v=(c<m?c:m)*0.95; v=int(v); if(v<1)v=1; print v}')"
-  else
-    brutal_up="$(awk -v m="$up_max" -v s="$SAFETY" \
-      'BEGIN{v=int(m*s); if(v<1)v=1; print v}')"
-  fi
-  brutal_down="$(awk -v m="$down_max" -v s="$SAFETY" \
-    'BEGIN{v=int(m*s); if(v<1)v=1; print v}')"
+  read -r brutal_up brutal_down <<EOF
+$(compute_brutal_rates "$cap" "$up_max" "$down_max")
+EOF
   log "measured: down max ${down_max} / up max ${up_max} (median ${up_med}) Mbps, tc cap ${cap:-none}"
   log "brutal params:   up_mbps=$brutal_up down_mbps=$brutal_down (per-connection, mux only)"
 
   mkdir -p "$STATE_DIR"
   cat > "$BRUTAL_ENV" <<EOF
 # generated by nep-kernel install.sh $(date -Is)
-# measured down_max=${down_max}Mbps up_max=${up_max}Mbps up_median=${up_med}Mbps safety=$SAFETY tc_cap=${cap:-none} brutal_up=min(cap,up_max)*0.95
+# measured down_max=${down_max}Mbps up_max=${up_max}Mbps up_median=${up_med}Mbps safety=$SAFETY tc_cap=${cap:-none} up_override=${UP_OVERRIDE:-none} down_override=${DOWN_OVERRIDE:-none}
+# brutal_up = override as-is, else min(tc_cap,up_max)*0.95, else up_max*safety; brutal_down = override as-is, else down_max*safety
 BRUTAL_UP_MBPS=$brutal_up
 BRUTAL_DOWN_MBPS=$brutal_down
 EOF
@@ -353,27 +652,80 @@ EOF
 }
 
 apply_sing_box() {
-  local cfg="$1" up="$2" down="$3"
+  local cfg="$1" up="$2" down="$3" bak
   [ -f "$cfg" ] || die "sing-box config not found: $cfg"
   command -v python3 >/dev/null || die "python3 required for --apply-sing-box"
-  cp -a "$cfg" "$cfg.bak.$(date +%Y%m%d%H%M%S)"
-  UP="$up" DOWN="$down" python3 - "$cfg" <<'PY'
-import json, os, sys
+  bak="$cfg.bak.$(date +%Y%m%d%H%M%S)"
+  cp -a "$cfg" "$bak"
+  # Only inbound types that support multiplex get patched; tun/direct/
+  # mixed/socks/http etc. would make sing-box reject the whole config.
+  # Write is atomic (tmp in same dir + rename, mode/owner preserved).
+  if ! UP="$up" DOWN="$down" python3 - "$cfg" <<'PY'
+import json, os, sys, tempfile
 p = sys.argv[1]
-cfg = json.load(open(p))
+MUX_TYPES = {"vless", "vmess", "trojan", "shadowsocks",
+             "hysteria2", "tuic", "anytls"}
+try:
+    with open(p) as fh:
+        cfg = json.load(fh)
+except Exception as e:
+    sys.exit(f"cannot parse {p}: {e}")
 up, down = int(os.environ["UP"]), int(os.environ["DOWN"])
-n = 0
+patched, skipped = [], []
 for ib in cfg.get("inbounds", []):
+    t = ib.get("type", "?")
+    if t not in MUX_TYPES:
+        skipped.append(t)
+        continue
     mux = ib.setdefault("multiplex", {})
     mux["enabled"] = True
     mux["brutal"] = {"enabled": True, "up_mbps": up, "down_mbps": down}
-    n += 1
-if not n:
-    sys.exit("no inbounds in config")
-json.dump(cfg, open(p, "w"), indent=2, ensure_ascii=False)
-print(f"patched {n} inbound(s)")
+    patched.append(t)
+if not patched:
+    sys.exit("no multiplex-capable inbounds in config "
+             f"(found: {skipped or 'none'}); config left unchanged")
+st = os.stat(p)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(p)),
+                           prefix=".sing-box-", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w") as fh:
+        json.dump(cfg, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, st.st_mode & 0o7777)
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    os.replace(tmp, p)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+print(f"patched {len(patched)} inbound(s) {patched}, "
+      f"skipped {len(skipped)} {skipped}", file=sys.stderr)
 PY
-  log "patched $cfg (backup kept). Restart sing-box to apply: systemctl restart sing-box"
+  then
+    die "failed to patch $cfg; original left unchanged (backup: $bak)"
+  fi
+  # Validate with the real binary when available; roll back on failure.
+  local sb=""
+  sb="$(command -v sing-box || true)"
+  [ -n "$sb" ] || { [ -x /usr/local/bin/sing-box ] && sb=/usr/local/bin/sing-box; }
+  if [ -n "$sb" ]; then
+    if "$sb" check -D "$(dirname "$cfg")" -c "$cfg" >&2; then
+      log "sing-box check OK: $cfg"
+    else
+      cp -a "$bak" "$cfg"
+      die "sing-box check failed on patched $cfg; restored backup $bak. Fix the config / brutal params and rerun."
+    fi
+  else
+    warn "sing-box binary not found; patched config NOT validated with 'sing-box check' (backup: $bak)"
+  fi
+  log "patched $cfg (backup: $bak). Restart sing-box to apply: systemctl restart sing-box"
 }
 
 verify_brutal_socket() { # up_mbps: prove per-socket brutal + params work
@@ -387,7 +739,8 @@ s.setsockopt(socket.IPPROTO_TCP, TCP_CONGESTION, b"brutal")
 s.setsockopt(socket.IPPROTO_TCP, TCP_BRUTAL_PARAMS, struct.pack("<QI", rate, 15))
 raw = s.getsockopt(socket.IPPROTO_TCP, TCP_BRUTAL_VERSION, 16)
 ver = "".join(chr(c) for c in raw if 32 <= c < 127).strip() or "unknown"
-print(f"[nep-kernel] brutal socket OK, version {ver}, rate {rate} B/s")
+print(f"[nep-kernel] brutal socket OK, version {ver}, rate {rate} B/s",
+      file=__import__("sys").stderr)
 s.close()
 PY
 }
@@ -396,15 +749,76 @@ cmd_status() {
   echo "kernel:      $(uname -r)"
   echo "available:   $(cat /proc/sys/net/ipv4/tcp_available_congestion_control)"
   echo "default:     $(cat /proc/sys/net/ipv4/tcp_congestion_control) / $(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo n/a)"
-  [ -f "$BRUTAL_ENV" ] && { echo "brutal env:"; cat "$BRUTAL_ENV"; } || echo "brutal env:  not generated yet ($0 brutal)"
-  ls /boot/vmlinuz-* 2>/dev/null | sed 's/^/boot image:  /'
+  # grub default / trial-boot state
+  if [ -f /etc/default/grub ]; then
+    echo "grub:        $(grep -E '^GRUB_DEFAULT=' /etc/default/grub | tail -1 || echo 'GRUB_DEFAULT unset')"
+    echo "grub cmdline:$(grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub | tail -1 | sed 's/^GRUB_CMDLINE_LINUX_DEFAULT=//' || echo ' unset')"
+  else
+    echo "grub:        no /etc/default/grub"
+  fi
+  if command -v grub-editenv >/dev/null && [ -f /boot/grub/grubenv ]; then
+    local env_out
+    env_out="$(grub-editenv /boot/grub/grubenv list 2>/dev/null || true)"
+    echo "grub saved:  $(printf '%s\n' "$env_out" | sed -n 's/^saved_entry=//p' | head -1 || true)"
+    local next_entry
+    next_entry="$(printf '%s\n' "$env_out" | sed -n 's/^next_entry=//p' | head -1 || true)"
+    [ -n "$next_entry" ] && echo "grub trial:  next boot only -> $next_entry (run '$0 confirm' after it boots OK)"
+  fi
+  # brutal params + whether they are applied to sing-box
+  if [ -f "$BRUTAL_ENV" ]; then
+    echo "brutal env:"; cat "$BRUTAL_ENV"
+  else
+    echo "brutal env:  not generated yet ($0 brutal)"
+  fi
+  [ -f /etc/sysctl.d/zzzzz-nep-brutal.conf ] \
+    && echo "brutal sysctl: /etc/sysctl.d/zzzzz-nep-brutal.conf present (bbr+fq default)" \
+    || echo "brutal sysctl: not written yet"
+  local cfg found=""
+  for cfg in ${SING_BOX_CONFIG:+"$SING_BOX_CONFIG"} \
+             /etc/sing-box/config.json /usr/local/etc/sing-box/config.json; do
+    [ -f "$cfg" ] || continue
+    found="$cfg"; break
+  done
+  if [ -z "$found" ]; then
+    echo "sing-box:    no config found in usual paths; brutal applied state unknown"
+  elif command -v python3 >/dev/null; then
+    CFG="$found" python3 - <<'PY'
+import json, os
+p = os.environ["CFG"]
+try:
+    cfg = json.load(open(p))
+except Exception as e:
+    print(f"sing-box:    {p} unparsable: {e}")
+    raise SystemExit
+rows = []
+for ib in cfg.get("inbounds", []):
+    b = (ib.get("multiplex") or {}).get("brutal") or {}
+    if b.get("enabled"):
+        rows.append(f"{ib.get('type','?')} up={b.get('up_mbps')} down={b.get('down_mbps')}")
+print(f"sing-box:    {p}: " + ("brutal applied to " + ", ".join(rows)
+                              if rows else "brutal NOT applied to any inbound"))
+PY
+  else
+    grep -q '"brutal"' "$found" \
+      && echo "sing-box:    $found mentions brutal (install python3 for detail)" \
+      || echo "sing-box:    $found: brutal NOT applied"
+  fi
+  ls /boot/vmlinuz-* 2>/dev/null | sed 's/^/boot image:  /' || true
 }
 
-case "${1:-install}" in
-  install) shift || true; cmd_install "$@";;
-  brutal)  shift; cmd_brutal "$@";;
-  status)  cmd_status;;
-  -h|--help|help) sed -n '2,19p' "$0";;
-  *.deb|http://*|https://*) cmd_install "$@";;
-  *) die "unknown command: $1 (install|brutal|status)";;
-esac
+main() {
+  case "${1:-install}" in
+    install) shift || true; cmd_install "$@";;
+    confirm) shift; cmd_confirm "$@";;
+    brutal)  shift; cmd_brutal "$@";;
+    status)  cmd_status;;
+    -h|--help|help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d';;
+    http://*) die "refusing plain http:// deb URL (no integrity, MITM = root RCE): $1 -- use https:// or a local file";;
+    *.deb|https://*) cmd_install "$@";;
+    *) die "unknown command: $1 (install|confirm|brutal|status)";;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
