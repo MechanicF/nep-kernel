@@ -41,7 +41,7 @@
   不满足直接报错退出（不会静默编出无 Brutal 的内核）；产物 deb + SHA256SUMS
 - `trim.sh` — 从 Debian cloud config 精简到 config-nep2 基线的脚本（参考，
   路径参数化：`trim.sh [源码目录] [baseline config]`）
-- `install.sh` — 一键安装 + Brutal 自动测速（见下）
+- `install.sh` — 一键安装 + Brutal 自动测速 + zram 压缩内存 swap（见下）
 - `.github/workflows/build.yml` — GitHub Actions 手动触发编译：从
   deb.debian.org trixie 索引解析当前 linux-source-6.12 版本（不硬编码），
   跑 build.sh，解包 deb 验证 config 里 brutal/bbr/htb，产物 deb+SHA256SUMS
@@ -85,6 +85,10 @@ sudo ./install.sh brutal
 # 可选：直接写进 sing-box 配置（自动备份）
 sudo ./install.sh brutal --apply-sing-box /etc/sing-box/config.json
 ./install.sh status
+# 3) zram 压缩内存 swap（默认内存 50%、zstd，systemd 持久化）
+sudo ./install.sh zram
+sudo ./install.sh zram --size-percent 50 --algo zstd   # 可调
+sudo ./install.sh zram --disable                       # 关闭并移除持久化
 ```
 
 - 测速：Cloudflare 3 轮，下行 50MB 取最大值 × 0.9（100MB 会被 CF 严重低估，Ciallo 实测 59–134 vs 50MB 的 ~780Mbps）；上行 `up_mbps = min(tc 限速上限 cap, 上行实测最大值) × 0.95`（只贴 cap 会在 cap 高于真实上行时超发：狗云 cap 1052 vs 实测 ~688 曾生成 999；只用测速中位 × 0.9 又会压慢约 30%）；无 tc 上限时上行最大值 × 0.9。下行源不可用时用上行估算并警告，可 `--up-mbps/--down-mbps` 手动覆盖。
@@ -92,3 +96,12 @@ sudo ./install.sh brutal --apply-sing-box /etc/sing-box/config.json
 - Ciallo 实测（2026-12-13 修复后）：下行三轮 614/779/715 取 max 779，上行中位 271，tc 上限 360，应用 up=342 / down=701Mbps；同条件交替 Python 上传 30MB：brutal@342 为 282/273Mbps，BBRv3 为 239/243Mbps。
 
 - 安装前根盘驱动检查：脚本识别根盘类型/驱动（virtio-blk `/dev/vd*`、virtio-scsi `/dev/sd*`、NVMe、Xen、MMC）和根文件系统，读 deb 内 `/boot/config-*` 核对对应驱动是否内建（`=y`），缺了直接拒绝安装（物理 ATA/SCSI、未知类型则警告确认）。狗云教训：只查“有 virtio 设备”拦不住 virtio-scsi 根盘 + 砍 SCSI 的内核。
+
+- zram（小内存 VPS）：`install.sh zram` 默认开内存 50% 的 zstd 压缩 swap
+  （`nep-zram.service` 开机按 MemTotal 重建，内存扩容自动跟随；优先级 100，
+  已有磁盘 swap 保留不动、作低优先级兜底），并写 sysctl
+  `vm.swappiness=100`、`vm.page-cluster=0`。不用时几乎不占内存，内存紧时
+  冷页先压缩进 RAM 而不是挤掉 page cache 或落盘。重跑幂等；改大小/算法时
+  若 zram 里有页在用会拒绝 swapoff（`FORCE=1` 强行）。实测 2026-12-13：
+  Ciallo（1.9G）开 967.9M、狗云（3.9G）开 1.9G，均为 zstd，xray/meridian
+  等服务不受影响，`systemctl restart nep-zram` 重建正常。
