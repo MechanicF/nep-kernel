@@ -2,8 +2,17 @@
 # nep-kernel installer + TCP Brutal auto-tune
 # 1C1G virtio proxy servers (sing-box / mihomo / xray), Debian amd64.
 #
+# One-click (menu):
+#   bash <(curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh?$(date +%s)")
+#   # get.sh installs this script as /usr/local/sbin/nep-kernel, then opens
+#   # the menu. Later just run:  sudo nep-kernel
+#   # Or run the menu without installing anything:
+#   bash <(curl -q -fsSL https://raw.githubusercontent.com/MechanicF/nep-kernel/main/install.sh)
+#
 # Usage:
-#   ./install.sh [kernel.deb|https://.../kernel.deb]   # install kernel (default)
+#   ./install.sh               # interactive menu (terminal only)
+#   ./install.sh menu          # interactive menu
+#   ./install.sh [kernel.deb|https://.../kernel.deb]   # install kernel
 #   ./install.sh install [--reboot] [deb|url]
 #   ./install.sh confirm [kernel-version]  # after a successful trial boot:
 #                                          # make the running (or given) kernel
@@ -1098,17 +1107,135 @@ PY
   ls /boot/vmlinuz-* 2>/dev/null | sed 's/^/boot image:  /' || true
 }
 
+usage() {
+  cat <<'EOF'
+nep-kernel installer + TCP Brutal auto-tune (Debian amd64, virtio VPS)
+
+One-click menu:
+  bash <(curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh?$(date +%s)")
+  # installs /usr/local/sbin/nep-kernel and opens the menu; later: sudo nep-kernel
+
+Usage:
+  install.sh                 interactive menu (terminal only)
+  install.sh menu            interactive menu
+  install.sh install [--reboot] [kernel.deb|https://.../kernel.deb]
+                             install kernel (trial boot; old kernel kept)
+  install.sh confirm [ver]   after trial boot OK: permanent grub default
+  install.sh brutal [--rounds N] [--size-mb N] [--up-mbps N]
+                    [--down-mbps N] [--apply-sing-box cfg]
+                             speedtest (default 1GB up + 1GB down x3,
+                             ~6GB traffic) and write Brutal params
+  install.sh zram [--size-percent N] [--algo zstd|lz4|lz4hc|deflate]
+                  [--disable]  compressed RAM swap (default 50% RAM, zstd)
+  install.sh status          kernel / congestion / grub / brutal / zram
+  install.sh help            this text
+
+Env: DEB_URL, DEB_SHA256, ASSUME_YES=1, FORCE=1, SAFETY, SPEED_BYTES,
+     SPEED_MAX_TIME (see header comments in the script for details).
+Brutal is per-socket only; never set it as system default congestion.
+EOF
+}
+
+# ---------- interactive menu ----------
+# Eric-style numbered menu for humans; every entry just calls the same
+# cmd_* functions the CLI uses, in a subshell so a die/failure in one
+# action returns to the menu instead of killing it.
+menu_prompt() { # $1=label $2=default -> echoes answer (default if empty)
+  local ans
+  read -r -p "$1 [$2]: " ans || ans=""
+  printf '%s' "${ans:-$2}"
+}
+
+cmd_menu() {
+  [ -t 0 ] || die "menu needs an interactive terminal (stdin is not a tty); use subcommands: install|confirm|brutal|zram|status"
+  local choice deb reboot size rounds cfg percent algo
+  while true; do
+    cat >&2 <<EOF
+
+================ nep-kernel ================
+ kernel : $(uname -r)
+ default: $(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo '?') / $(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo '?')   available: $(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || echo '?')
+ zram   : $(awk '$1=="/dev/zram0"{printf "%sKiB prio %s", $3, $5; f=1} END{if(!f) printf "off"}' /proc/swaps 2>/dev/null || echo '?')
+ brutal : $([ -f "$BRUTAL_ENV" ] && grep -E '^BRUTAL_(UP|DOWN)_MBPS=' "$BRUTAL_ENV" | tr '\n' ' ' || echo 'params not generated yet')
+--------------------------------------------
+  1) status            查看状态
+  2) install kernel    装特化内核 (trial boot, 旧内核保留回滚)
+  3) confirm           试启动成功后设为永久默认
+  4) brutal            测速生成 Brutal 参数 (默认约 6GB 流量)
+  5) zram on           开 zram 压缩内存 swap
+  6) zram off          关 zram
+  7) help              帮助
+  0) exit              退出
+============================================
+EOF
+    read -r -p "请选择 [0-7]: " choice || { echo >&2; return 0; }
+    case "$choice" in
+      1) ( cmd_status ) || warn "status failed";;
+      2)
+        deb="$(menu_prompt 'deb 路径或 https URL (空=GitHub Release 自动找)' '')"
+        reboot="$(menu_prompt '装完立即重启试启动? y/N' 'N')"
+        case "$reboot" in
+          y|Y|yes|YES)
+            if [ -n "$deb" ]; then ( cmd_install --reboot "$deb" ) || warn "install failed"
+            else ( cmd_install --reboot ) || warn "install failed"; fi;;
+          *)
+            if [ -n "$deb" ]; then ( cmd_install "$deb" ) || warn "install failed"
+            else ( cmd_install ) || warn "install failed"; fi;;
+        esac;;
+      3) ( cmd_confirm ) || warn "confirm failed";;
+      4)
+        size="$(menu_prompt '每轮每方向测速 MB (1000=约6GB总流量)' '1000')"
+        rounds="$(menu_prompt '轮数' '3')"
+        cfg="$(menu_prompt 'sing-box 配置路径 (空=只写参数文件)' '')"
+        if ! is_pos_int "$size" || ! is_pos_int "$rounds"; then
+          warn "size/rounds must be positive integers"
+        elif [ -n "$cfg" ]; then
+          ( cmd_brutal --size-mb "$size" --rounds "$rounds" --apply-sing-box "$cfg" ) || warn "brutal failed"
+        else
+          ( cmd_brutal --size-mb "$size" --rounds "$rounds" ) || warn "brutal failed"
+        fi;;
+      5)
+        percent="$(menu_prompt 'zram 占内存 %' '50')"
+        algo="$(menu_prompt '压缩算法 zstd|lz4|lz4hc|deflate' 'zstd')"
+        case "$algo" in
+          zstd|lz4|lz4hc|deflate)
+            if is_pos_int "$percent"; then
+              ( cmd_zram --size-percent "$percent" --algo "$algo" ) || warn "zram failed"
+            else warn "percent must be a positive integer"; fi;;
+          *) warn "unknown algo: $algo";;
+        esac;;
+      6) ( cmd_zram --disable ) || warn "zram --disable failed";;
+      7) usage;;
+      0|q|quit|exit) return 0;;
+      '') ;;
+      *) warn "unknown choice: $choice";;
+    esac
+  done
+}
+
 main() {
-  case "${1:-install}" in
-    install) shift || true; cmd_install "$@";;
+  if [ $# -eq 0 ]; then
+    # No args: humans get the menu. Non-interactive no-arg runs used to
+    # mean "install"; keep that only when the caller explicitly opted in
+    # (ASSUME_YES=1 or DEB_URL set) so `curl ... | bash` can never
+    # silently install a kernel.
+    if [ -t 0 ]; then cmd_menu
+    elif [ "${ASSUME_YES:-0}" = 1 ] || [ -n "${DEB_URL:-}" ]; then cmd_install
+    else usage >&2; die "no command given (non-interactive); use install|confirm|brutal|zram|status|menu"
+    fi
+    return
+  fi
+  case "$1" in
+    menu)    cmd_menu;;
+    install) shift; cmd_install "$@";;
     confirm) shift; cmd_confirm "$@";;
     brutal)  shift; cmd_brutal "$@";;
     zram)    shift; cmd_zram "$@";;
     status)  cmd_status;;
-    -h|--help|help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d';;
+    -h|--help|help) usage;;
     http://*) die "refusing plain http:// deb URL (no integrity, MITM = root RCE): $1 -- use https:// or a local file";;
     *.deb|https://*) cmd_install "$@";;
-    *) die "unknown command: $1 (install|confirm|brutal|zram|status)";;
+    *) die "unknown command: $1 (menu|install|confirm|brutal|zram|status)";;
   esac
 }
 

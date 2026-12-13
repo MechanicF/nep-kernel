@@ -41,7 +41,8 @@
   不满足直接报错退出（不会静默编出无 Brutal 的内核）；产物 deb + SHA256SUMS
 - `trim.sh` — 从 Debian cloud config 精简到 config-nep2 基线的脚本（参考，
   路径参数化：`trim.sh [源码目录] [baseline config]`）
-- `install.sh` — 一键安装 + Brutal 自动测速 + zram 压缩内存 swap（见下）
+- `get.sh` — 一键入口：下载 install.sh 装为 `nep-kernel` 命令并打开菜单
+- `install.sh` — 菜单式交互 + 一键安装 + Brutal 自动测速 + zram 压缩内存 swap（见下）
 - `.github/workflows/build.yml` — GitHub Actions 手动触发编译：从
   deb.debian.org trixie 索引解析当前 linux-source-6.12 版本（不硬编码），
   跑 build.sh，解包 deb 验证 config 里 brutal/bbr/htb，产物 deb+SHA256SUMS
@@ -74,9 +75,24 @@ sudo reboot
 
 回滚：grub 菜单选旧内核。
 
+## 一键菜单（推荐）
+
+```bash
+bash <(curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh?$(date +%s)")
+```
+
+get.sh 把 install.sh 下载装为 `/usr/local/sbin/nep-kernel`（校验 shebang/
+标记/`bash -n` 后才安装），然后打开编号菜单：1 状态 / 2 装内核 /
+3 confirm 试启动 / 4 Brutal 测速 / 5 zram 开 / 6 zram 关 / 7 帮助 / 0 退出。
+之后随时 `sudo nep-kernel` 进菜单，`sudo nep-kernel status` 等子命令照常可用。
+不想装命令也可以直接跑菜单：`bash <(curl -q -fsSL https://raw.githubusercontent.com/MechanicF/nep-kernel/main/install.sh)`。
+无参数非交互运行不会自动装内核（除非显式 `ASSUME_YES=1` 或设了 `DEB_URL`），
+`curl | bash` 不会误装。固定版本：`NEP_KERNEL_REF=<commit-sha>`。
+
 ## install.sh 一键安装 + Brutal 自动测速
 
 ```bash
+sudo ./install.sh          # 菜单（终端里）；或 ./install.sh menu
 # 1) 装内核（本地 deb / URL / GitHub Release 自动找；保留旧内核 grub 回滚）
 sudo ./install.sh ./linux-image-*-nep2_*.deb
 sudo reboot
