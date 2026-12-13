@@ -3,9 +3,18 @@ name: Build kernel
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    name: Build nep2 kernel debs
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -13,32 +22,118 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev dwarves debhelper dpkg-dev rsync kmod cpio xz-utils curl
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl debhelper \
+            dpkg-dev dwarves fakeroot flex kmod libelf-dev libncurses-dev \
+            libssl-dev python3 rsync xz-utils zstd
 
-      - name: Download Debian linux-source-6.12
+      - name: Resolve linux-source-6.12 from Debian trixie index
+        id: source
         run: |
           set -euo pipefail
-          curl -fsSL https://deb.debian.org/debian/dists/trixie/main/binary-all/Packages.xz -o Packages.xz
-          xz -dc Packages.xz > Packages
-          deb_path="$(awk '/^Package: linux-source-6.12$/,/^$/' Packages | awk '/^Filename:/ {print $2; exit}')"
-          test -n "$deb_path"
-          curl -fsSL "https://deb.debian.org/debian/$deb_path" -o linux-source-6.12.deb
+          index_url="https://deb.debian.org/debian/dists/trixie/main/binary-all/Packages.xz"
+          curl -fsSL "$index_url" -o Packages.xz
+          python3 - <<'PY'
+          import lzma
+          import os
+          import sys
+
+          wanted = {"Version", "Filename", "SHA256", "Size"}
+          package = {}
+          found = None
+
+          with lzma.open("Packages.xz", "rt", encoding="utf-8", errors="replace") as index:
+              for raw_line in index:
+                  line = raw_line.rstrip("\n")
+                  if not line:
+                      if package.get("Package") == "linux-source-6.12":
+                          found = package
+                          break
+                      package = {}
+                      continue
+                  if line[0] in " \t":
+                      continue
+                  key, sep, value = line.partition(": ")
+                  if sep:
+                      package[key] = value.strip()
+          if found is None and package.get("Package") == "linux-source-6.12":
+              found = package
+          if found is None:
+              sys.exit("linux-source-6.12 not found in Debian trixie index")
+          missing = sorted(wanted - found.keys())
+          if missing:
+              sys.exit(f"Missing fields in Debian index entry: {', '.join(missing)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={found['Version']}\n")
+              output.write(f"filename={found['Filename']}\n")
+              output.write(f"sha256={found['SHA256']}\n")
+              output.write(f"size={found['Size']}\n")
+          print(f"linux-source-6.12 {found['Version']}")
+          print(f"Filename: {found['Filename']}")
+          print(f"SHA256: {found['SHA256']}")
+          PY
+
+      - name: Download and verify linux-source-6.12
+        env:
+          SOURCE_FILENAME: ${{ steps.source.outputs.filename }}
+          SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
+          SOURCE_VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "Downloading linux-source-6.12 ${SOURCE_VERSION}"
+          curl -fsSL "https://deb.debian.org/debian/${SOURCE_FILENAME}" -o linux-source-6.12.deb
+          printf '%s  %s\n' "${SOURCE_SHA256}" "linux-source-6.12.deb" | sha256sum --check --strict -
           mkdir -p linux-source-pkg
           dpkg-deb -x linux-source-6.12.deb linux-source-pkg
-          tar -xf linux-source-pkg/usr/src/linux-source-6.12.tar.xz
+          test -f linux-source-pkg/usr/src/linux-source-6.12.tar.xz
+          echo "SRC_TARBALL=${GITHUB_WORKSPACE}/linux-source-pkg/usr/src/linux-source-6.12.tar.xz" >> "${GITHUB_ENV}"
 
-      - name: Configure kernel
+      - name: Build kernel with build.sh
         run: |
-          cp config-nep2 linux-source-6.12/.config
-          make -C linux-source-6.12 olddefconfig
+          set -euo pipefail
+          chmod +x ./build.sh
+          ./build.sh
 
-      - name: Build kernel deb packages
+      - name: Verify BRUTAL and BBR in image deb config
         run: |
-          make -C linux-source-6.12 -j"$(nproc)" bindeb-pkg LOCALVERSION=-nep2
+          set -euo pipefail
+          shopt -s nullglob
+          image_debs=(build-work/linux-image-*-nep2_*.deb)
+          if (( ${#image_debs[@]} != 1 )); then
+            echo "Expected exactly one linux-image-*-nep2 deb, found ${#image_debs[@]}:" >&2
+            printf '%s\n' "${image_debs[@]:-}" >&2
+            ls -lh build-work/*.deb >&2 || true
+            exit 1
+          fi
+          rm -rf verify-image
+          mkdir -p verify-image
+          dpkg-deb -x "${image_debs[0]}" verify-image
+          config_file="$(find verify-image/boot -maxdepth 1 -type f -name 'config-*' -print -quit)"
+          test -n "${config_file}"
+          echo "Checking ${config_file} from ${image_debs[0]}"
+          grep -E '^CONFIG_TCP_CONG_(BRUTAL|BBR)=' "${config_file}"
+          grep -qx 'CONFIG_TCP_CONG_BRUTAL=y' "${config_file}"
+          grep -qx 'CONFIG_TCP_CONG_BBR=y' "${config_file}"
 
-      - name: Upload kernel deb packages
+      - name: List debs and write checksums
+        run: |
+          set -euo pipefail
+          ls -lh build-work/*.deb
+          (cd build-work && sha256sum ./*.deb > SHA256SUMS)
+          cat build-work/SHA256SUMS
+          {
+            echo "### nep2 kernel build"
+            echo
+            echo "- Debian source: linux-source-6.12 ${{ steps.source.outputs.version }}"
+            echo "- Source SHA256: \`${{ steps.source.outputs.sha256 }}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload kernel debs
         uses: actions/upload-artifact@v4
         with:
-          name: nep-kernel-debs
-          path: "*.deb"
+          name: nep2-kernel-debs-${{ steps.source.outputs.version }}
+          path: |
+            build-work/*.deb
+            build-work/SHA256SUMS
           if-no-files-found: error
+          retention-days: 30
