@@ -8,9 +8,9 @@
 
 - NR_CPUS 8192 -> 2，关 NUMA，HZ 250 -> 1000
 - 关 DEBUG_INFO / FTRACE / KPROBES / PERF / 透明大页
-- 砍 ATA/SCSI/NVMe/USB/声卡/无线/蓝牙/物理网卡/显卡驱动/KVM host/异类协议和文件系统
+- 砍 ATA/NVMe/USB/声卡/无线/蓝牙/物理网卡/显卡驱动/KVM host/异类协议和文件系统（SCSI 保留：virtio-scsi 根盘需要）
 - TCP 拥塞只留 BBR/cubic/reno
-- 内置 virtio-blk/net、ext4、BBR、fq、TUN、nftables/conntrack；WireGuard/zram/HTB 模块
+- 内置 virtio-blk、virtio-scsi（`SCSI+BLK_DEV_SD+SCSI_VIRTIO=y`，狗云 `/dev/sda1` 实测需要，砍了重启找不到根盘）、virtio-net、ext4、BBR、fq、TUN、nftables/conntrack；WireGuard/zram/HTB 模块
 - config: =y 1805 -> 1590，=m 1139 -> ~816
 
 实测 (Ciallo 1C/1.9G)：启动 7.0s -> 5.2s，模块 74 -> 29，Slab 68M -> 42M，性能不掉。
@@ -63,6 +63,8 @@ sudo ./install.sh brutal --apply-sing-box /etc/sing-box/config.json
 ./install.sh status
 ```
 
-- 测速：Cloudflare 3 轮，下行 50MB 取最大值 × 0.9（100MB 会被 CF 严重低估，Ciallo 实测 59–134 vs 50MB 的 ~780Mbps）；上行取中位数 × 0.9，但检测到 egress tc htb/tbf 限速上限时 `up_mbps` 直接贴上限 × 0.95（测速 × 0.9 会把已贴近上限的链路压慢约 30%）。下行源不可用时用上行估算并警告，可 `--up-mbps/--down-mbps` 手动覆盖。
+- 测速：Cloudflare 3 轮，下行 50MB 取最大值 × 0.9（100MB 会被 CF 严重低估，Ciallo 实测 59–134 vs 50MB 的 ~780Mbps）；上行取最大值，`up_mbps = min(tc 限速上限, 上行实测最大值) × 0.95`（只贴 cap 会在 cap 高于真实上行时超发：狗云 cap 1052 vs 实测 ~688 生成了 999；只用测速中位 × 0.9 又会压慢约 30%）；无 tc 上限时上行最大值 × 0.9。下行源不可用时用上行估算并警告，可 `--up-mbps/--down-mbps` 手动覆盖。
 - Brutal 是 per-socket 参数，**不能设为系统默认拥塞**（无参数会限到 ~1Mbps）；脚本保持默认 bbr(v3)+fq，把测速结果写到 `/etc/nep-kernel/brutal.env` 和 `brutal-sing-box.json`（sing-box `multiplex.brutal`，per-connection，只适合 mux）。
 - Ciallo 实测（2026-12-13 修复后）：下行三轮 614/779/715 取 max 779，上行中位 271，tc 上限 360，应用 up=342 / down=701Mbps；同条件交替 Python 上传 30MB：brutal@342 为 282/273Mbps，BBRv3 为 239/243Mbps。
+
+- 安装前根盘驱动检查：脚本识别根盘类型/驱动（virtio-blk `/dev/vd*`、virtio-scsi `/dev/sd*`、NVMe、Xen、MMC）和根文件系统，读 deb 内 `/boot/config-*` 核对对应驱动是否内建（`=y`），缺了直接拒绝安装（物理 ATA/SCSI、未知类型则警告确认）。狗云教训：只查“有 virtio 设备”拦不住 virtio-scsi 根盘 + 砍 SCSI 的内核。

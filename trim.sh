@@ -18,7 +18,7 @@ $S --disable GENERIC_CPU --enable MNATIVE_INTEL 2>/dev/null || true
 # keep PREEMPT_DYNAMIC as-is
 
 # --- drivers: virtio-only VM, BIOS, no physical hw ---
-for o in ATA SCSI NVME_CORE BLK_DEV_NVME USB_SUPPORT USB SOUND SND MEDIA_SUPPORT \
+for o in ATA NVME_CORE BLK_DEV_NVME USB_SUPPORT USB SOUND SND MEDIA_SUPPORT \
   DRM_NOUVEAU DRM_AMDGPU DRM_I915 DRM_RADEON DRM_VIRTIO_GPU \
   WLAN CFG80211 MAC80211 BT NFC CAN W1 POWER_SUPPLY HWMON_THERMAL \
   INPUT_JOYSTICK INPUT_TABLET INPUT_TOUCHSCREEN INPUT_MOUSE INPUT_KEYBOARD \
@@ -50,6 +50,8 @@ for o in DCCP SCTP RDS TIPC AX25 IPX DECNET LLC2 PHONET IEEE802154 6LOWPAN \
 # --- proxy core builtin ---
 $S --enable TCP_CONG_BBR --enable NET_SCH_FQ --enable TUN --module WIREGUARD
 $S --enable VIRTIO --enable VIRTIO_PCI --enable VIRTIO_BLK --enable VIRTIO_NET --enable VIRTIO_BALLOON
+# virtio-scsi root disks (e.g. /dev/sda1) need these built-in, not cut
+$S --enable SCSI --enable BLK_DEV_SD --enable SCSI_VIRTIO
 $S --enable EXT4_FS --enable OVERLAY_FS
 $S --enable NF_CONNTRACK --enable NF_TABLES --enable NFT_COMPAT
 $S --enable IP_NF_IPTABLES --enable IP6_NF_IPTABLES
@@ -62,4 +64,5 @@ make olddefconfig >/root/kbuild/olddefconfig.log 2>&1
 echo "=== after trim ==="
 grep -c '=y' .config; grep -c '=m' .config
 grep -E '^(CONFIG_NR_CPUS|CONFIG_HZ=|CONFIG_NUMA|CONFIG_DEBUG_INFO=|CONFIG_FTRACE=|CONFIG_TCP_CONG_BBR|CONFIG_NET_SCH_FQ|CONFIG_VIRTIO_NET|CONFIG_VIRTIO_BLK|CONFIG_EXT4_FS|CONFIG_TUN=|CONFIG_LOCALVERSION=)' .config
-grep -E '^CONFIG_(ATA|SCSI|USB_SUPPORT|SOUND|DRM_NOUVEAU|BTRFS_FS)=' .config || echo "ata/scsi/usb/sound/nouveau/btrfs: off"
+grep -E '^CONFIG_(SCSI|BLK_DEV_SD|SCSI_VIRTIO)=' .config
+grep -E '^CONFIG_(ATA|USB_SUPPORT|SOUND|DRM_NOUVEAU|BTRFS_FS)=' .config || echo "ata/usb/sound/nouveau/btrfs: off"

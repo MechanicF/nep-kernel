@@ -68,6 +68,78 @@ find_deb() {
   die "no kernel deb found. Build one via GitHub Actions ($REPO -> Actions -> Build kernel), download the artifact, then: $0 ./linux-image-*-nep2_*.deb  (or pass a URL / set DEB_URL)"
 }
 
+
+# ---------- root disk driver check ----------
+# The trimmed kernel only guarantees virtio-blk + virtio-scsi root disks.
+# Installing a kernel without the root disk driver = unbootable box
+# (gouyun lesson: /dev/sda1 via virtio-scsi, old nep2 had SCSI cut).
+# Verify against the config shipped inside the deb (/boot/config-*),
+# not just "some virtio device exists" (virtio_net alone proves nothing).
+root_disk_info() { # echoes "disk fstype driver" e.g. "sda ext4 virtio_scsi"
+  local src disk fstype drv=""
+  src="$(findmnt -no SOURCE / 2>/dev/null | head -1)"
+  fstype="$(findmnt -no FSTYPE / 2>/dev/null | head -1)"
+  # strip btrfs subvolume suffix / overlay etc.
+  src="${src%%[*}"
+  disk="$(lsblk -no PKNAME "$src" 2>/dev/null | head -1)"
+  [ -n "$disk" ] || disk="$(basename "$src" | sed -E 's/p?[0-9]+$//')"
+  if [ -e "/sys/block/$disk/device/driver" ]; then
+    drv="$(basename "$(readlink -f "/sys/block/$disk/device/driver")")"
+  fi
+  echo "$disk $fstype $drv"
+}
+
+check_root_disk() { # deb
+  local deb="$1" disk fstype drv need="" cfg missing="" o
+  read -r disk fstype drv <<EOF
+$(root_disk_info)
+EOF
+  log "root disk: /dev/$disk fstype=${fstype:-?} driver=${drv:-unknown}"
+  case "$disk" in
+    vd*)  need="VIRTIO_BLK" ;;
+    sd*)
+      if [ "$drv" = "virtio_scsi" ]; then
+        need="SCSI BLK_DEV_SD SCSI_VIRTIO"
+      else
+        warn "root disk /dev/$disk is SCSI/SATA via '${drv:-unknown}', not virtio-scsi."
+        warn "this kernel drops physical ATA/SCSI HBA drivers; reboot may not find root."
+        confirm "Install anyway (you have console/rollback)?"
+        return 0
+      fi ;;
+    nvme*)
+      need="BLK_DEV_NVME"
+      warn "root disk is NVMe; nep2 config has BLK_DEV_NVME off by default." ;;
+    xvd*) need="XEN_BLKDEV_FRONTEND" ;;
+    mmcblk*) need="MMC" ;;
+    *)
+      warn "unrecognised root disk type /dev/$disk; cannot verify driver support."
+      confirm "Install anyway (you have console/rollback)?"
+      return 0 ;;
+  esac
+  case "$fstype" in
+    ext2|ext3|ext4) need="$need EXT4_FS" ;;
+    xfs)   need="$need XFS_FS" ;;
+    btrfs) need="$need BTRFS_FS" ;;
+    f2fs)  need="$need F2FS_FS" ;;
+  esac
+  cfg="$(dpkg-deb --fsys-tarfile "$deb" 2>/dev/null \
+        | tar -xO --wildcards './boot/config-*' 2>/dev/null || true)"
+  if [ -z "$cfg" ]; then
+    warn "no /boot/config-* inside deb; cannot verify root disk driver ($need)."
+    confirm "Install anyway (you have console/rollback)?"
+    return 0
+  fi
+  for o in $need; do
+    # must be built-in (=y): root disk is needed before modules load,
+    # unless initramfs carries it -- do not rely on that.
+    printf '%s\n' "$cfg" | grep -qx "CONFIG_${o}=y" || missing="$missing CONFIG_${o}"
+  done
+  if [ -n "$missing" ]; then
+    die "kernel in $deb lacks built-in root disk support:$missing (root=/dev/$disk driver=${drv:-?}). Refusing to install; rebuild with those =y (config-nep2 now ships SCSI_VIRTIO+BLK_DEV_SD) or pick another deb."
+  fi
+  log "root disk driver check OK (built-in:$need)"
+}
+
 cmd_install() {
   need_root install
   local src=""
@@ -87,6 +159,7 @@ cmd_install() {
   local deb; deb="$(find_deb "$src")"
   local pkg ver
   pkg="$(dpkg-deb -f "$deb" Package)"; ver="$(dpkg-deb -f "$deb" Version)"
+  check_root_disk "$deb"
   log "installing $pkg $ver from $deb"
   log "current kernel: $(uname -r) (kept in grub menu for rollback)"
   confirm "Install $pkg and make it the grub default?"
@@ -216,26 +289,34 @@ cmd_brutal() {
   [ -n "$cap" ] && [ "$cap" -gt 0 ] && log "egress tc rate cap detected: ${cap} Mbps"
 
   # brutal up_mbps = server send rate (upload), down_mbps = server receive.
-  # If an egress tc cap exists it IS the real ceiling: hug it at 95%
-  # (measured*safety under-shoots badly when BBR already nears the cap;
-  # Ciallo cap 360: 253 measured-based was ~30% slow, 342 ~= BBR).
-  # Without a cap, fall back to measured median * SAFETY.
-  local brutal_up brutal_down
-  if [ -n "$cap" ] && [ "$cap" -gt 0 ] && [ -z "$UP_OVERRIDE" ]; then
-    brutal_up="$(awk -v c="$cap" 'BEGIN{v=int(c*0.95); if(v<1)v=1; print v}')"
+  # brutal_up = min(tc cap, measured) * 0.95. Neither alone is safe:
+  # cap alone over-sends when the cap sits above the real uplink
+  # (gouyun: cap 1052 vs measured ~688 -> 999 generated, oversend);
+  # measured median alone under-shoots (Ciallo: median 271 -> 253, ~30%
+  # slow vs cap 360). So measured = MAX round (like download), and the
+  # cap only ever lowers it. Without a cap: measured max * SAFETY.
+  local brutal_up brutal_down up_max
+  up_max="$(printf '%s' "$ups" | maxv)"
+  [ -n "$up_max" ] && [ "$up_max" -gt 0 ] || up_max="$up_med"
+  if [ -n "$UP_OVERRIDE" ]; then
+    brutal_up="$(awk -v m="$up_max" -v s="$SAFETY" \
+      'BEGIN{v=int(m*s); if(v<1)v=1; print v}')"
+  elif [ -n "$cap" ] && [ "$cap" -gt 0 ]; then
+    brutal_up="$(awk -v c="$cap" -v m="$up_max" \
+      'BEGIN{v=(c<m?c:m)*0.95; v=int(v); if(v<1)v=1; print v}')"
   else
-    brutal_up="$(awk -v m="$up_med" -v s="$SAFETY" -v c="${cap:-0}" \
-      'BEGIN{v=int(m*s); if(c>0 && v>c) v=c; if(v<1)v=1; print v}')"
+    brutal_up="$(awk -v m="$up_max" -v s="$SAFETY" \
+      'BEGIN{v=int(m*s); if(v<1)v=1; print v}')"
   fi
   brutal_down="$(awk -v m="$down_max" -v s="$SAFETY" \
     'BEGIN{v=int(m*s); if(v<1)v=1; print v}')"
-  log "measured: down max ${down_max} / up median ${up_med} Mbps"
+  log "measured: down max ${down_max} / up max ${up_max} (median ${up_med}) Mbps, tc cap ${cap:-none}"
   log "brutal params:   up_mbps=$brutal_up down_mbps=$brutal_down (per-connection, mux only)"
 
   mkdir -p "$STATE_DIR"
   cat > "$BRUTAL_ENV" <<EOF
 # generated by nep-kernel install.sh $(date -Is)
-# measured down_max=${down_max}Mbps up_median=${up_med}Mbps safety=$SAFETY tc_cap=${cap:-none}
+# measured down_max=${down_max}Mbps up_max=${up_max}Mbps up_median=${up_med}Mbps safety=$SAFETY tc_cap=${cap:-none} brutal_up=min(cap,up_max)*0.95
 BRUTAL_UP_MBPS=$brutal_up
 BRUTAL_DOWN_MBPS=$brutal_down
 EOF
