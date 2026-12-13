@@ -8,8 +8,10 @@
 #   ./install.sh confirm [kernel-version]  # after a successful trial boot:
 #                                          # make the running (or given) kernel
 #                                          # the permanent grub default
-#   ./install.sh brutal [--rounds N] [--up-mbps N] [--down-mbps N]
-#                       [--apply-sing-box cfg]
+#   ./install.sh brutal [--rounds N] [--size-mb N] [--up-mbps N]
+#                       [--down-mbps N] [--apply-sing-box cfg]
+#                       # speedtest: 1GB down + 1GB up per round, 3 rounds
+#                       # (~6GB traffic total); --size-mb shrinks it
 #   ./install.sh zram [--size-percent N] [--algo zstd|lz4|lz4hc|deflate]
 #                     [--disable]
 #                     # compressed RAM swap, default 50% of RAM, zstd,
@@ -33,6 +35,9 @@
 #                           missing grub, no virtio devices)
 #      SAFETY=0.9           brutal rate = measured * SAFETY (manual
 #                           --up-mbps/--down-mbps overrides are used as-is)
+#      SPEED_BYTES=1000000000  speedtest transfer size per direction/round
+#      SPEED_MAX_TIME=180   per-transfer curl cap, seconds (a partial
+#                           transfer still yields a usable speed)
 #
 # Brutal note: NEVER set brutal as system default congestion control.
 # Without per-socket TCP_BRUTAL_PARAMS it limits connections to ~1 Mbps
@@ -48,6 +53,8 @@ BRUTAL_ENV="$STATE_DIR/brutal.env"
 BRUTAL_JSON="$STATE_DIR/brutal-sing-box.json"
 SAFETY="${SAFETY:-0.9}"
 ROUNDS=3
+SPEED_BYTES="${SPEED_BYTES:-1000000000}"
+SPEED_MAX_TIME="${SPEED_MAX_TIME:-180}"
 DOWN_OVERRIDE=""
 UP_OVERRIDE=""
 REBOOT=0
@@ -252,7 +259,9 @@ EOF
   for o in $need; do
     # must be built-in (=y): root disk + NIC are needed before/without
     # relying on initramfs module loading.
-    printf '%s\n' "$cfg" | grep -qx "CONFIG_${o}=y" || missing="$missing CONFIG_${o}"
+    # herestring, not printf|grep: grep -q exits on match, printf takes
+    # SIGPIPE, and pipefail then reports a false "missing" for early lines.
+    grep -qx "CONFIG_${o}=y" <<<"$cfg" || missing="$missing CONFIG_${o}"
   done
   if [ -n "$missing" ]; then
     die "kernel in $deb lacks built-in root disk / NIC support:$missing (root=/dev/$disk driver=${drv:-?}). Refusing to install; rebuild with those =y (config-nep2 ships SCSI_VIRTIO+BLK_DEV_SD+VIRTIO_NET+VIRTIO_PCI+PCI) or pick another deb."
@@ -451,40 +460,92 @@ cmd_confirm() {
 }
 
 # ---------- speedtest ----------
-# Cloudflare speed endpoints; prints Mbps (integer)
+# Cloudflare speed endpoints; prints Mbps (integer).
+# Default transfer is 1GB per direction per round: long enough to get
+# past slow-start, burst allowances and short-window throttling, so the
+# measured rate is the sustained link rate Brutal should be told about
+# (50MB rounds read ~15% high on Ciallo). 3 rounds up+down is ~6GB of
+# traffic; --size-mb / SPEED_BYTES shrinks it when the box has a tight
+# monthly cap. SPEED_MAX_TIME caps each chunk; a partial chunk still
+# reports a valid size/time, so slow links measure fine.
+#
+# Cloudflare caps single requests (measured 2026-12-13): __down rejects
+# >=100MB with 403, __up rejects 1GB with 413 and throttles long single
+# uploads (500MB averaged half the 50MB rate). So the 1GB is sent as
+# sequential 50MB chunks and aggregated as total bytes / total time.
 UA="Mozilla/5.0 (X11; Linux x86_64) nep-kernel-install"
-speed_down() { # bytes -> Mbps; Cloudflare first, parallel OVH fallback
-  local bps
-  if bps="$(curl -fsS -A "$UA" -o /dev/null -w '%{speed_download}' --max-time 25 \
-        "https://speed.cloudflare.com/__down?bytes=$1" 2>/dev/null)" && [ "${bps%.*}" -gt 0 ]; then
-    awk -v b="$bps" 'BEGIN{printf "%d", b*8/1000000}'; return
+SPEED_CHUNK_BYTES=50000000
+mbps_of() { # bytes/sec -> Mbps, empty/invalid/<1Mbps -> fail
+  awk -v b="${1:-0}" 'BEGIN{m=int(b*8/1000000); if(m>=1){print m; exit 0} exit 1}'
+}
+agg_mbps() { # total_bytes total_seconds -> Mbps
+  awk -v s="$1" -v t="$2" 'BEGIN{if(s>0 && t>0){m=int(s*8/t/1000000); if(m>=1){print m; exit 0}} exit 1}'
+}
+speed_down() { # bytes -> Mbps; Cloudflare chunks, parallel OVH fallback
+  local total="$1" done=0 size_sum=0 time_sum=0 chunk out code size t
+  while [ "$done" -lt "$total" ]; do
+    chunk=$(( total - done ))
+    [ "$chunk" -gt "$SPEED_CHUNK_BYTES" ] && chunk="$SPEED_CHUNK_BYTES"
+    out="$(curl -fsS -A "$UA" -o /dev/null \
+          -w '%{http_code} %{size_download} %{time_total}' \
+          --max-time "$SPEED_MAX_TIME" \
+          "https://speed.cloudflare.com/__down?bytes=$chunk" 2>/dev/null || true)"
+    read -r code size t <<<"$out"
+    if [ "$code" != 200 ] || [ -z "${size:-}" ] || [ "$size" -le 0 ]; then
+      break
+    fi
+    size_sum=$(( size_sum + size ))
+    time_sum="$(awk -v a="$time_sum" -v b="$t" 'BEGIN{print a+b}')"
+    done=$(( done + chunk ))
+    [ "$size" -lt "$chunk" ] && break  # partial (timeout): aggregate stands
+  done
+  if [ "$size_sum" -ge "$SPEED_CHUNK_BYTES" ] || [ "$done" -ge "$total" ]; then
+    agg_mbps "$size_sum" "$time_sum" && return
   fi
-  # single far-away flows under-measure; sum 4 parallel range flows
-  local seg=$(( $1 / 4 )) tmp; tmp="$(mktemp -d)"
+  # Cloudflare unavailable: single far-away flows under-measure, so sum
+  # 4 parallel range flows (10Gb.dat is 10 Gbit = 1.25GB, ranges fit)
+  local seg=$(( total / 4 )) tmp bps; tmp="$(mktemp -d)"
   local i start
   for i in 0 1 2 3; do
     start=$(( i * seg ))
-    curl -fsS -A "$UA" -o /dev/null -w '%{speed_download}' --max-time 25 \
+    curl -fsS -A "$UA" -o /dev/null -w '%{speed_download}' \
+      --max-time "$SPEED_MAX_TIME" \
       -r "${start}-$(( start + seg - 1 ))" \
-      "https://proof.ovh.net/files/1Gb.dat" > "$tmp/$i" 2>/dev/null || true &
+      "https://proof.ovh.net/files/10Gb.dat" > "$tmp/$i" 2>/dev/null || true &
   done
   wait
   bps="$(awk '{s+=$1} END{print s+0}' "$tmp"/*)"
   rm -rf "$tmp"
-  if [ "${bps%.*}" -le 0 ]; then
-    bps="$(curl -fsS -A "$UA" -o /dev/null -w '%{speed_download}' --max-time 25 \
-      -r "0-24999999" "https://proof.ovh.net/files/1Gb.dat" 2>/dev/null)" || return 1
-  fi
-  [ "${bps%.*}" -gt 0 ] || return 1
-  awk -v b="$bps" 'BEGIN{printf "%d", b*8/1000000}'
+  mbps_of "$bps" && return
+  bps="$(curl -fsS -A "$UA" -o /dev/null -w '%{speed_download}' \
+        --max-time "$SPEED_MAX_TIME" \
+        -r "0-$(( seg - 1 ))" "https://proof.ovh.net/files/10Gb.dat" \
+        2>/dev/null || true)"
+  mbps_of "$bps"
 }
-speed_up() { # bytes -> Mbps
-  local bps try
+speed_up() { # bytes -> Mbps; sequential Cloudflare chunks, aggregated
+  local total="$1" try
   for try in 1 2 3; do
-    if bps="$(head -c "$1" /dev/zero | curl -fsS -A "$UA" -o /dev/null -w '%{speed_upload}' --max-time 25 \
-          -H 'Content-Type: application/octet-stream' --data-binary @- \
-          "https://speed.cloudflare.com/__up" 2>/dev/null)" && [ "${bps%.*}" -gt 0 ]; then
-      awk -v b="$bps" 'BEGIN{printf "%d", b*8/1000000}'; return
+    local done=0 size_sum=0 time_sum=0 chunk out code size t
+    while [ "$done" -lt "$total" ]; do
+      chunk=$(( total - done ))
+      [ "$chunk" -gt "$SPEED_CHUNK_BYTES" ] && chunk="$SPEED_CHUNK_BYTES"
+      out="$(head -c "$chunk" /dev/zero | curl -fsS -A "$UA" -o /dev/null \
+            -w '%{http_code} %{size_upload} %{time_total}' \
+            --max-time "$SPEED_MAX_TIME" \
+            -H 'Content-Type: application/octet-stream' --data-binary @- \
+            "https://speed.cloudflare.com/__up" 2>/dev/null || true)"
+      read -r code size t <<<"$out"
+      if [ "$code" != 200 ] || [ -z "${size:-}" ] || [ "$size" -le 0 ]; then
+        break
+      fi
+      size_sum=$(( size_sum + size ))
+      time_sum="$(awk -v a="$time_sum" -v b="$t" 'BEGIN{print a+b}')"
+      done=$(( done + chunk ))
+      [ "$size" -lt "$chunk" ] && break
+    done
+    if [ "$size_sum" -ge "$SPEED_CHUNK_BYTES" ] || [ "$done" -ge "$total" ]; then
+      agg_mbps "$size_sum" "$time_sum" && return
     fi
     sleep $(( try * 3 ))
   done
@@ -551,6 +612,11 @@ cmd_brutal() {
         is_pos_int "$2" || die "--rounds must be a positive integer (got: $2)"
         [ "$2" -le 20 ] || die "--rounds too large (max 20, got: $2)"
         ROUNDS="$2"; shift 2;;
+      --size-mb)
+        [ $# -ge 2 ] || die "--size-mb requires a value"
+        is_pos_int "$2" || die "--size-mb must be a positive integer (got: $2)"
+        [ "$2" -le 10000 ] || die "--size-mb too large (max 10000, got: $2)"
+        SPEED_BYTES=$(( $2 * 1000000 )); shift 2;;
       --apply-sing-box)
         [ $# -ge 2 ] || die "--apply-sing-box requires a config path"
         SING_BOX_CONFIG="$2"; shift 2;;
@@ -568,6 +634,10 @@ cmd_brutal() {
   done
   awk -v s="$SAFETY" 'BEGIN{exit !(s>0 && s<=1)}' \
     || die "SAFETY must be a number in (0,1] (got: $SAFETY)"
+  is_pos_int "$SPEED_BYTES" \
+    || die "SPEED_BYTES must be a positive integer (got: $SPEED_BYTES)"
+  is_pos_int "$SPEED_MAX_TIME" \
+    || die "SPEED_MAX_TIME must be a positive integer (got: $SPEED_MAX_TIME)"
   need_root brutal
   local avail; avail="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control)"
   case " $avail " in
@@ -576,16 +646,16 @@ cmd_brutal() {
   esac
   command -v curl >/dev/null || die "curl required"
   log "kernel $(uname -r), congestion available: $avail"
-  log "speedtest: $ROUNDS rounds (Cloudflare), safety factor $SAFETY"
+  log "speedtest: $ROUNDS rounds x $((SPEED_BYTES/1000000))MB down + $((SPEED_BYTES/1000000))MB up (Cloudflare, ~$((ROUNDS*SPEED_BYTES*2/1000000000))GB traffic), safety factor $SAFETY"
   [ -n "$UP_OVERRIDE" ] && log "manual up override: ${UP_OVERRIDE} Mbps (used as-is, no SAFETY/cap)"
   [ -n "$DOWN_OVERRIDE" ] && log "manual down override: ${DOWN_OVERRIDE} Mbps (used as-is, no SAFETY)"
 
   local downs="" ups="" i d u
   for i in $(seq 1 "$ROUNDS"); do
     if [ -n "$DOWN_OVERRIDE" ]; then d="$DOWN_OVERRIDE";
-    else d="$(speed_down 50000000)" || d=""; fi
+    else d="$(speed_down "$SPEED_BYTES")" || d=""; fi
     if [ -n "$UP_OVERRIDE" ]; then u="$UP_OVERRIDE";
-    else u="$(speed_up 50000000)" || u=""; fi
+    else u="$(speed_up "$SPEED_BYTES")" || u=""; fi
     log "round $i: down ${d:-fail} Mbps, up ${u:-fail} Mbps"
     [ -n "$d" ] && [ "$d" -gt 0 ] && downs="$downs$d
 "
@@ -593,10 +663,11 @@ cmd_brutal() {
 "
   done
   [ -n "$downs" ] || [ -n "$ups" ] || die "all speedtest rounds failed (retry later or pass --up-mbps/--down-mbps)"
-  # Download: 50MB rounds, take MAX. CF __down at 100MB badly under-measures
-  # on some links (Ciallo: 59-134 Mbps at 100MB vs ~780 at 50MB), and a
-  # median of throttled rounds would strangle brutal down_mbps. The fastest
-  # round is closest to the real link; SAFETY below still leaves headroom.
+  # Download: 1GB rounds, take MAX. Short CF __down transfers can badly
+  # under-measure on some links (Ciallo: 59-134 Mbps at 100MB vs ~780 at
+  # 50MB), and a median of throttled rounds would strangle brutal
+  # down_mbps. The fastest round is closest to the real link; SAFETY
+  # below still leaves headroom.
   local down_max up_med cap
   down_max="$(printf '%s' "$downs" | maxv)"
   up_med="$(printf '%s' "$ups" | median)"
@@ -623,7 +694,7 @@ EOF
   mkdir -p "$STATE_DIR"
   cat > "$BRUTAL_ENV" <<EOF
 # generated by nep-kernel install.sh $(date -Is)
-# measured down_max=${down_max}Mbps up_max=${up_max}Mbps up_median=${up_med}Mbps safety=$SAFETY tc_cap=${cap:-none} up_override=${UP_OVERRIDE:-none} down_override=${DOWN_OVERRIDE:-none}
+# measured down_max=${down_max}Mbps up_max=${up_max}Mbps up_median=${up_med}Mbps rounds=$ROUNDS speed_bytes=$SPEED_BYTES safety=$SAFETY tc_cap=${cap:-none} up_override=${UP_OVERRIDE:-none} down_override=${DOWN_OVERRIDE:-none}
 # brutal_up = override as-is, else min(tc_cap,up_max)*0.95, else up_max*safety; brutal_down = override as-is, else down_max*safety
 BRUTAL_UP_MBPS=$brutal_up
 BRUTAL_DOWN_MBPS=$brutal_down

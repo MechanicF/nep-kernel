@@ -91,9 +91,9 @@ sudo ./install.sh zram --size-percent 50 --algo zstd   # 可调
 sudo ./install.sh zram --disable                       # 关闭并移除持久化
 ```
 
-- 测速：Cloudflare 3 轮，下行 50MB 取最大值 × 0.9（100MB 会被 CF 严重低估，Ciallo 实测 59–134 vs 50MB 的 ~780Mbps）；上行 `up_mbps = min(tc 限速上限 cap, 上行实测最大值) × 0.95`（只贴 cap 会在 cap 高于真实上行时超发：狗云 cap 1052 vs 实测 ~688 曾生成 999；只用测速中位 × 0.9 又会压慢约 30%）；无 tc 上限时上行最大值 × 0.9。下行源不可用时用上行估算并警告，可 `--up-mbps/--down-mbps` 手动覆盖。
+- 测速：Cloudflare 3 轮，每轮下行 1GB + 上行 1GB（共约 6GB 流量，流量紧的机器可用 `--size-mb N` 缩小）。CF 单请求有上限（实测 2026-12-13：`__down` ≥100MB 返回 403、`__up` 1GB 返回 413 且长单连接上传会被限速），所以 1GB 拆成顺序 50MB 分片、按总字节/总时间聚合，测的是持续速率而非短时峰值。下行取三轮最大值 × 0.9；上行 `up_mbps = min(tc 限速上限 cap, 上行实测最大值) × 0.95`（只贴 cap 会在 cap 高于真实上行时超发：狗云 cap 1052 vs 实测 ~688 曾生成 999；只用测速中位 × 0.9 又会压慢约 30%）；无 tc 上限时上行最大值 × 0.9。下行源不可用时用上行估算并警告，可 `--up-mbps/--down-mbps` 手动覆盖。
 - Brutal 是 per-socket 参数，**不能设为系统默认拥塞**（无参数会限到 ~1Mbps）；脚本保持默认 bbr(v3)+fq，把测速结果写到 `/etc/nep-kernel/brutal.env` 和 `brutal-sing-box.json`（sing-box `multiplex.brutal`，per-connection，只适合 mux）。
-- Ciallo 实测（2026-12-13 修复后）：下行三轮 614/779/715 取 max 779，上行中位 271，tc 上限 360，应用 up=342 / down=701Mbps；同条件交替 Python 上传 30MB：brutal@342 为 282/273Mbps，BBRv3 为 239/243Mbps。
+- Ciallo 实测（2026-12-13）：50MB 测速下行 max 792 / 上行 max 310，应用 up=294 / down=712Mbps；改 1GB 分片测速后下行三轮 724/688/599、上行 244/245/250，应用 up=237 / down=651Mbps——持续速率比 50MB 峰值低约 1–2 成，参数更保守不超发。英国机 CstoneCloud（300M 口）50MB 为 266/266 → up/down=239；1GB 为下行 max 277 / 上行 max 214 → up=192 / down=249Mbps。同条件交替 Python 上传 30MB：brutal@342 为 282/273Mbps，BBRv3 为 239/243Mbps。
 
 - 安装前根盘驱动检查：脚本识别根盘类型/驱动（virtio-blk `/dev/vd*`、virtio-scsi `/dev/sd*`、NVMe、Xen、MMC）和根文件系统，读 deb 内 `/boot/config-*` 核对对应驱动是否内建（`=y`），缺了直接拒绝安装（物理 ATA/SCSI、未知类型则警告确认）。狗云教训：只查“有 virtio 设备”拦不住 virtio-scsi 根盘 + 砍 SCSI 的内核。
 
