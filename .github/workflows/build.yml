@@ -30,9 +30,8 @@ jobs:
           set -euo pipefail
           # Resolve the current version from the trixie Packages index
           # instead of hardcoding one (index may list several; take highest).
-          { curl -fsSL https://deb.debian.org/debian/dists/trixie/main/binary-amd64/Packages.gz; \
-            curl -fsSL https://deb.debian.org/debian-security/dists/trixie-security/main/binary-amd64/Packages.gz; } \
-            | gzip -dc \
+          { curl -fsSL https://deb.debian.org/debian/dists/trixie/main/binary-amd64/Packages.gz | gzip -dc; \
+            curl -fsSL https://deb.debian.org/debian-security/dists/trixie-security/updates/main/binary-amd64/Packages.xz | xz -dc; } \
             | awk 'BEGIN{RS="";FS="\n"} {
                 pkg=""; ver=""; fn=""; sha=""
                 for (i=1;i<=NF;i++) {
