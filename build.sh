@@ -67,7 +67,7 @@ make olddefconfig
 
 # --- assertions: v2 features must survive olddefconfig ---
 fail=0
-for want in CONFIG_TCP_CONG_BRUTAL=y CONFIG_TCP_CONG_BBR=y CONFIG_VFAT_FS=m; do
+for want in CONFIG_TCP_CONG_BRUTAL=y CONFIG_TCP_CONG_BBR=y CONFIG_VFAT_FS=m CONFIG_KEYBOARD_ATKBD=y CONFIG_E1000=m CONFIG_BLK_DEV_NVME=m CONFIG_XFS_FS=m CONFIG_BLK_DEV_DM=m; do
   if ! grep -qx "$want" .config; then
     echo "ERROR: $want missing after olddefconfig (got: $(grep -E "^#? ?${want%%=*}[= ]" .config || echo 'not present'))" >&2
     fail=1
@@ -85,6 +85,9 @@ rm -f ../*.deb ../SHA256SUMS
 make -j"$JOBS" bindeb-pkg KDEB_PKGVERSION="$(make -s kernelversion)-1"
 
 cd ..
+# Keep only the image deb: bindeb-pkg also emits headers/libc-dev, and a
+# stray `dpkg -i *.deb` would overwrite the distro linux-libc-dev.
+rm -f ./linux-headers-*.deb ./linux-libc-dev_*.deb
 ls -lh ./*.deb
 sha256sum ./*.deb | tee SHA256SUMS
 echo "Done."

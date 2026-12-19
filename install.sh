@@ -138,7 +138,7 @@ find_deb() {
       https://*)
         local tmp; tmp="$(mktemp -d)/kernel.deb"
         log "downloading $src"
-        curl -fL --proto '=https' --retry 3 -o "$tmp" "$src" || die "download failed: $src"
+        curl -fL --proto '=https' --connect-timeout 10 --max-time 900 --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp" "$src" || die "download failed: $src"
         echo "$tmp"; return;;
       *) [ -f "$src" ] || die "deb not found: $src"; echo "$src"; return;;
     esac
@@ -154,9 +154,19 @@ find_deb() {
   # GitHub Releases latest .deb asset
   log "no local deb, querying GitHub Releases ($REPO)"
   local url
-  url="$(curl -fsSL --proto '=https' "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
-        | grep -o '"browser_download_url": *"[^"]*\.deb"' | head -1 | cut -d'"' -f4 || true)"
-  if [ -n "$url" ]; then find_deb "$url"; return; fi
+  local api sha_url deb_path
+  api="$(curl -fsSL --proto '=https' --connect-timeout 10 --max-time 30 --retry 3 --retry-all-errors "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
+  url="$(printf '%s' "$api" | grep -o '"browser_download_url": *"[^"]*\.deb"' | head -1 | cut -d'"' -f4 || true)"
+  sha_url="$(printf '%s' "$api" | grep -o '"browser_download_url": *"[^"]*\.deb\.sha256"' | head -1 | cut -d'"' -f4 || true)"
+  if [ -n "$url" ]; then
+    deb_path="$(find_deb "$url")"
+    # auto-fetch the release .sha256 asset so verify_deb_checksum is not optional
+    if [ -n "$sha_url" ]; then
+      curl -fsSL --proto '=https' --connect-timeout 10 --max-time 30 --retry 3 --retry-all-errors -o "$deb_path.sha256" "$sha_url" \
+        || warn "could not download $sha_url; checksum verification will ask"
+    fi
+    echo "$deb_path"; return
+  fi
   die "no kernel deb found. Build one via GitHub Actions ($REPO -> Actions -> Build kernel), download the artifact, then: $0 ./linux-image-*-nep2_*.deb  (or pass a URL / set DEB_URL)"
 }
 
@@ -196,8 +206,13 @@ check_boot_space() { # deb [bootdir]
   inst_kb="$(dpkg-deb -f "$deb" Installed-Size 2>/dev/null || true)"
   is_pos_int "${inst_kb:-0}" || inst_kb=0
   deb_kb=$(( ( $(stat -c %s "$deb") + 1023 ) / 1024 ))
-  # installed files + 64MiB headroom for the generated initramfs
-  need_kb=$(( (inst_kb > deb_kb ? inst_kb : deb_kb) + 65536 ))
+  # Only ./boot/* lands on $bootdir (/lib/modules is on /): size that
+  # payload from the deb listing + 150MiB initramfs headroom. Using total
+  # Installed-Size false-failed small separate /boot partitions.
+  local boot_kb
+  boot_kb="$(dpkg-deb -c "$deb" 2>/dev/null | awk '$6 ~ /^\.\/boot\// {s+=$3} END{print int(s/1024)}')"
+  is_pos_int "${boot_kb:-0}" || boot_kb=$deb_kb
+  need_kb=$(( boot_kb + 153600 ))
   avail_kb="$(df -Pk "$bootdir" | awk 'NR==2{print $4}')"
   is_pos_int "${avail_kb:-0}" || die "cannot determine free space on $bootdir"
   log "$bootdir free: $((avail_kb/1024))MiB, need ~$((need_kb/1024))MiB (kernel + initramfs headroom)"
@@ -222,6 +237,13 @@ root_disk_info() { # echoes "disk fstype driver" e.g. "sda ext4 virtio_scsi"
   if [ -e "/sys/block/$disk/device/driver" ]; then
     drv="$(basename "$(readlink -f "/sys/block/$disk/device/driver")")"
   fi
+  # SCSI disks bind to 'sd'; the transport (virtio_scsi/ahci/...) is the
+  # host HBA's proc_name. Without this virtio-scsi was never recognised.
+  if [ "$drv" = sd ]; then
+    local host_proc
+    host_proc="$(readlink -f "/sys/block/$disk/device" 2>/dev/null | sed -n 's|\(.*host[0-9]*\)/target.*|\1/proc_name|p')"
+    [ -n "$host_proc" ] && [ -r "$host_proc" ] && drv="$(cat "$host_proc")"
+  fi
   echo "$disk $fstype $drv"
 }
 
@@ -238,12 +260,10 @@ EOF
         need="SCSI BLK_DEV_SD SCSI_VIRTIO"
       else
         warn "root disk /dev/$disk is SCSI/SATA via '${drv:-unknown}', not virtio-scsi."
-        warn "this kernel drops physical ATA/SCSI HBA drivers; reboot may not find root."
-        confirm_dangerous "Install anyway (you have console/rollback)?"
+        need="SCSI BLK_DEV_SD ATA SATA_AHCI ATA_PIIX"
       fi ;;
-    nvme*)
-      need="BLK_DEV_NVME"
-      warn "root disk is NVMe; nep2 config has BLK_DEV_NVME off by default." ;;
+    nvme*) need="BLK_DEV_NVME" ;;
+    dm-*)  need="BLK_DEV_DM" ;;
     xvd*) need="XEN_BLKDEV_FRONTEND" ;;
     mmcblk*) need="MMC" ;;
     *)
@@ -256,8 +276,43 @@ EOF
     btrfs) need="$need BTRFS_FS" ;;
     f2fs)  need="$need F2FS_FS" ;;
   esac
-  # NIC: without these built in the box boots with no network.
-  need="$need VIRTIO_NET VIRTIO_PCI PCI"
+  # LVM/LUKS/RAID root (source under /dev/mapper or /dev/md*)
+  case "$(findmnt -no SOURCE / 2>/dev/null | head -1)" in
+    /dev/mapper/*|/dev/dm-*) need="$need BLK_DEV_DM" ;;
+    /dev/md*) need="$need MD BLK_DEV_DM" ;;
+  esac
+  # Boot-critical mounts beyond / (the VFAT incident: /boot/efi vfat
+  # mount failure -> systemd emergency mode, panic rollback cannot help)
+  local tgt fst
+  while read -r tgt fst; do
+    case "$tgt" in /|/boot|/boot/efi|/var|/usr) ;; *) continue;; esac
+    case "$fst" in
+      vfat|fat|fat32) need="$need VFAT_FS NLS_CODEPAGE_437 NLS_ISO8859_1" ;;
+      ext2|ext3|ext4) need="$need EXT4_FS" ;;
+      xfs) need="$need XFS_FS" ;;
+      btrfs) need="$need BTRFS_FS" ;;
+    esac
+  done <<EOF2
+$(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
+EOF2
+  # NIC: check the actual NIC drivers, not just VIRTIO_NET
+  local nic nd
+  for nic in /sys/class/net/*; do
+    [ "${nic##*/}" = lo ] && continue
+    [ -e "$nic/device/driver" ] || continue
+    nd="$(basename "$(readlink -f "$nic/device/driver")")"
+    case "$nd" in
+      virtio_net) need="$need VIRTIO_NET VIRTIO_PCI PCI" ;;
+      e1000) need="$need E1000" ;;
+      e1000e) need="$need E1000E" ;;
+      8139too) need="$need 8139TOO" ;;
+      8139cp) need="$need 8139CP" ;;
+      vmxnet3) need="$need VMXNET3" ;;
+      xen_netfront) need="$need XEN_NETDEV_FRONTEND" ;;
+      *) warn "unknown NIC driver '$nd' on ${nic##*/}; cannot verify it exists in this kernel"
+         confirm_dangerous "Install anyway (you have console/rollback)?" ;;
+    esac
+  done
   cfg="$(dpkg-deb --fsys-tarfile "$deb" 2>/dev/null \
         | tar -xO --wildcards './boot/config-*' 2>/dev/null || true)"
   if [ -z "$cfg" ]; then
@@ -270,12 +325,12 @@ EOF
     # relying on initramfs module loading.
     # herestring, not printf|grep: grep -q exits on match, printf takes
     # SIGPIPE, and pipefail then reports a false "missing" for early lines.
-    grep -qx "CONFIG_${o}=y" <<<"$cfg" || missing="$missing CONFIG_${o}"
+    grep -qxE "CONFIG_${o}=(y|m)" <<<"$cfg" || missing="$missing CONFIG_${o}"
   done
   if [ -n "$missing" ]; then
     die "kernel in $deb lacks built-in root disk / NIC support:$missing (root=/dev/$disk driver=${drv:-?}). Refusing to install; rebuild with those =y (config-nep2 ships SCSI_VIRTIO+BLK_DEV_SD+VIRTIO_NET+VIRTIO_PCI+PCI) or pick another deb."
   fi
-  log "root disk + NIC driver check OK (built-in:$need)"
+  log "root disk + boot mounts + NIC driver check OK (y/m:$need)"
 }
 
 # ---------- grub: panic=10, saved default, one-time trial boot ----------
@@ -386,6 +441,18 @@ cmd_install() {
   [ "$(uname -m)" = x86_64 ] || die "amd64 only (got $(uname -m))"
   command -v dpkg >/dev/null || die "dpkg not found; Debian/Ubuntu only"
   check_secure_boot
+  if [ -r /etc/os-release ]; then
+    local os_id os_ver
+    os_id="$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"' | head -1)"
+    os_ver="$(sed -n 's/^VERSION_ID=//p' /etc/os-release | tr -d '"' | head -1)"
+    if [ "$os_id" != debian ]; then
+      warn "distro is ${os_id:-unknown} ${os_ver:-}, nep-kernel is built/tested on Debian 13."
+      confirm_dangerous "Install anyway?"
+    elif [ -n "$os_ver" ] && [ "$os_ver" -lt 13 ] 2>/dev/null; then
+      warn "Debian $os_ver < 13; nep-kernel is built/tested on Debian 13."
+      confirm_dangerous "Install anyway?"
+    fi
+  fi
   OLD_KERNEL="$(uname -r)"
   if ! ls /sys/bus/virtio/devices/ >/dev/null 2>&1 || [ -z "$(ls /sys/bus/virtio/devices/ 2>/dev/null)" ]; then
     warn "no virtio devices detected. This kernel drops physical NIC/storage drivers; on bare metal you may lose network/disk."
@@ -432,21 +499,26 @@ cmd_install() {
     fi
   fi
   trap - ERR
+  [ -s "/boot/initrd.img-$kver" ] || warn "no initramfs generated for $kver (initramfs-tools missing?); relying on built-in drivers only"
+  mkdir -p "$STATE_DIR"; printf '%s\n' "$kver" > "$STATE_DIR/last_installed" || true
   # Arm the one-time trial boot. Saved default = old kernel first, so a
   # panic (panic=10) reboots back into the old kernel, not a loop.
   local old_entry="" new_entry=""
   old_entry="$(grub_entry_for "$OLD_KERNEL" || true)"
   new_entry="$(grub_entry_for "$kver" || true)"
-  if command -v grub-set-default >/dev/null && [ -n "$old_entry" ]; then
-    grub_set_default_verified "$old_entry" \
-      || warn "grub-set-default '$old_entry' failed; saved default may not be the old kernel"
-  else
-    warn "could not pin saved grub default to old kernel $OLD_KERNEL (grub-set-default or menu entry missing)"
+  if [ -f /etc/default/grub ]; then
+    # Fail closed: without a pinned old-kernel default, panic=10 loops
+    # back into the new kernel forever.
+    if ! command -v grub-set-default >/dev/null || [ -z "$old_entry" ] \
+       || ! grub_set_default_verified "$old_entry"; then
+      die "cannot pin saved grub default to old kernel $OLD_KERNEL; refusing to arm trial boot (new kernel $kver is installed but not the default; reboot stays on $OLD_KERNEL)"
+    fi
   fi
   if command -v grub-reboot >/dev/null && [ -n "$new_entry" ]; then
     if grub_reboot_verified "$new_entry"; then
       log "trial boot armed: next boot only -> $kver (entry: $new_entry)"
       log "if it panics, panic=10 reboots into the old kernel $OLD_KERNEL."
+      log "if it hangs without panicking (emergency mode etc.), hard-reset from the provider panel: the trial entry is one-shot and the saved default is $OLD_KERNEL."
     else
       warn "grub-reboot '$new_entry' failed: trial boot NOT armed. Next reboot boots the old saved default; pick $kver manually in the grub menu to test it."
     fi
@@ -472,6 +544,10 @@ cmd_confirm() {
   local kver="${1:-$(uname -r)}"
   [ $# -le 1 ] || die "usage: $0 confirm [kernel-version]"
   need_root confirm
+  if [ -f "$STATE_DIR/last_installed" ] && [ "$(cat "$STATE_DIR/last_installed")" != "$kver" ]; then
+    warn "last installed nep kernel is $(cat "$STATE_DIR/last_installed"), you are confirming $kver (not yet rebooted into it?)."
+    confirm_dangerous "Confirm $kver as permanent default anyway?"
+  fi
   command -v grub-set-default >/dev/null \
     || die "grub-set-default not found; cannot set the permanent default"
   [ -f /etc/default/grub ] || die "no /etc/default/grub; not a grub system?"
@@ -479,7 +555,7 @@ cmd_confirm() {
   GRUB_BAK="$STATE_DIR/grub.bak.$(date +%Y%m%d%H%M%S)"
   cp -a /etc/default/grub "$GRUB_BAK"
   patch_grub_defaults /etc/default/grub
-  command -v update-grub >/dev/null && update-grub
+  if command -v update-grub >/dev/null; then update-grub || die "update-grub failed; default unchanged"; fi
   local entry; entry="$(grub_entry_for "$kver" || true)"
   [ -n "$entry" ] || die "no grub menu entry found for kernel $kver in /boot/grub/grub.cfg; default unchanged"
   grub_set_default_verified "$entry" || die "grub-set-default '$entry' failed"
@@ -775,7 +851,7 @@ apply_sing_box() {
 import json, os, sys, tempfile
 p = sys.argv[1]
 MUX_TYPES = {"vless", "vmess", "trojan", "shadowsocks",
-             "hysteria2", "tuic", "anytls"}
+             "anytls"}
 try:
     with open(p) as fh:
         cfg = json.load(fh)
