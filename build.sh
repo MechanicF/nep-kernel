@@ -67,7 +67,7 @@ make olddefconfig
 
 # --- assertions: v2 features must survive olddefconfig ---
 fail=0
-for want in CONFIG_TCP_CONG_BRUTAL=y CONFIG_TCP_CONG_BBR=y; do
+for want in CONFIG_TCP_CONG_BRUTAL=y CONFIG_TCP_CONG_BBR=y CONFIG_VFAT_FS=m; do
   if ! grep -qx "$want" .config; then
     echo "ERROR: $want missing after olddefconfig (got: $(grep -E "^#? ?${want%%=*}[= ]" .config || echo 'not present'))" >&2
     fail=1

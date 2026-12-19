@@ -54,12 +54,15 @@ for o in ATA NVME_CORE BLK_DEV_NVME USB_SUPPORT USB SOUND SND MEDIA_SUPPORT \
   VIRTIO_FS FUSE_FS 9P_FS CEPH_FS NFS_FS NFSD CIFS_FS SMB_SERVER \
   BTRFS_FS XFS_FS F2FS_FS JFS_FS REISERFS_FS OCFS2_FS GFS2_FS \
   ISO9660_FS UDF_FS SQUASHFS HFS_FS HFSPLUS_FS NTFS3_FS EXFAT_FS \
-  VFAT_FS MSDOS_FS \
+  MSDOS_FS \
   VSOCKETS VMWARE_VMCI BLK_DEV_SR CHR_DEV_SG CDROM \
   FB_RADEON FB_NVIDIA FB_INTEL FB_UVESA \
   I2C_ALGOBIT SPI GPIO_PLATFORMS PINCTRL \
   CRYPTO_TEST BLK_DEV_LOOP; do $S --disable $o; done
 # loop/fuse/autofs as modules, matching config-nep2 (=m)
+# VFAT_FS=m is required: UEFI machines mount /boot/efi (vfat); without it
+# systemd drops to emergency mode (M machine incident 2026-12-19).
+$S --module VFAT_FS
 $S --module BLK_DEV_LOOP
 $S --module FUSE_FS
 $S --module AUTOFS_FS
