@@ -80,10 +80,11 @@ fi
 echo "Config OK: $(grep -E '^CONFIG_TCP_CONG_(BBR|BRUTAL)=' .config | tr '\n' ' ')LOCALVERSION=$LOCALVERSION KCFLAGS=$KCFLAGS"
 
 # --- build deb ---
+unset LOCALVERSION
 rm -f ../*.deb ../SHA256SUMS
-make -j"$JOBS" bindeb-pkg KDEB_PKGVERSION="$(make -s kernelversion)${LOCALVERSION}-1"
+make -j"$JOBS" bindeb-pkg KDEB_PKGVERSION="$(make -s kernelversion)-1"
 
 cd ..
 ls -lh ./*.deb
 sha256sum ./*.deb | tee SHA256SUMS
-echo "Done. Install: sudo dpkg -i linux-image-*${LOCALVERSION}_*.deb"
+echo "Done."
