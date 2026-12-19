@@ -2,12 +2,12 @@
 # nep-kernel one-click entry: download install.sh, install it as the
 # `nep-kernel` command, then open the interactive menu (or pass args through).
 #
-#   bash <(curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh?$(date +%s)")
+#   curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh" | sudo bash
 #   sudo nep-kernel            # menu, afterwards
 #   sudo nep-kernel status     # any install.sh subcommand works
 #
 # Args are passed through to install.sh, e.g.:
-#   bash <(curl -q -fsSL https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh) status
+#   curl -q -fsSL https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh | sudo bash -s -- status
 #
 # Env: NEP_KERNEL_REF=main   git ref to fetch install.sh from
 #      NEP_KERNEL_BIN=/usr/local/sbin/nep-kernel   install destination
@@ -20,7 +20,7 @@ REF="${NEP_KERNEL_REF:-main}"
 BIN="${NEP_KERNEL_BIN:-/usr/local/sbin/nep-kernel}"
 URL="https://raw.githubusercontent.com/MechanicF/nep-kernel/${REF}/install.sh"
 
-[ "$(id -u)" = 0 ] || { echo "[nep-kernel] ERROR: run as root (sudo bash <(curl ...))" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "[nep-kernel] ERROR: run as root: curl -fsSL <get.sh URL> | sudo bash" >&2; exit 1; }
 command -v curl >/dev/null || { echo "[nep-kernel] ERROR: curl not found" >&2; exit 1; }
 
 tmp="$(mktemp)"

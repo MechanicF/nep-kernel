@@ -3,11 +3,11 @@
 # 1C1G virtio proxy servers (sing-box / mihomo / xray), Debian amd64.
 #
 # One-click (menu):
-#   bash <(curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh?$(date +%s)")
+#   curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh" | sudo bash
 #   # get.sh installs this script as /usr/local/sbin/nep-kernel, then opens
 #   # the menu. Later just run:  sudo nep-kernel
 #   # Or run the menu without installing anything:
-#   bash <(curl -q -fsSL https://raw.githubusercontent.com/MechanicF/nep-kernel/main/install.sh)
+#   curl -q -fsSL https://raw.githubusercontent.com/MechanicF/nep-kernel/main/install.sh | sudo bash
 #
 # Usage:
 #   ./install.sh               # interactive menu (terminal only)
@@ -167,7 +167,7 @@ find_deb() {
     fi
     echo "$deb_path"; return
   fi
-  die "no kernel deb found. Build one via GitHub Actions ($REPO -> Actions -> Build kernel), download the artifact, then: $0 ./linux-image-*-nep2_*.deb  (or pass a URL / set DEB_URL)"
+  die "no kernel deb found (GitHub API unreachable/rate-limited, or no Release asset). Download .deb + .deb.sha256 from https://github.com/$REPO/releases/latest on another machine, scp both here, then: $0 install ./linux-image-*-nep3_*.deb  (or pass a URL / set DEB_URL)"
 }
 
 # sha256: DEB_SHA256 env wins, else same-name <deb>.sha256 file
@@ -184,7 +184,7 @@ verify_deb_checksum() { # deb
   if [ -z "$expected" ]; then
     warn "no sha256 for $deb (set DEB_SHA256 or provide $deb.sha256)."
     warn "installing an unverified kernel deb as root: a tampered deb = full compromise."
-    ask_confirm "Install without checksum verification?"
+    confirm_dangerous "Install without checksum verification?"
     return 0
   fi
   case "$expected" in *[!0-9a-f]*|'') die "DEB_SHA256 is not a sha256 hex string: $expected";; esac
@@ -438,6 +438,9 @@ cmd_install() {
     esac
   done
   need_root install
+  if command -v systemd-detect-virt >/dev/null && systemd-detect-virt --quiet --container; then
+    die "running in a container (LXC/OpenVZ/Docker): containers share the host kernel and cannot install one."
+  fi
   [ "$(uname -m)" = x86_64 ] || die "amd64 only (got $(uname -m))"
   command -v dpkg >/dev/null || die "dpkg not found; Debian/Ubuntu only"
   check_secure_boot
@@ -483,6 +486,17 @@ cmd_install() {
     cp -a /etc/default/grub "$GRUB_BAK"
     patch_grub_defaults /etc/default/grub
     log "grub: GRUB_DEFAULT=saved, panic=10 (backup: $GRUB_BAK)"
+    # Pin saved default to the OLD kernel BEFORE installing anything:
+    # if we cannot, abort with the machine untouched. Pinning after
+    # dpkg would leave entry 0 = new kernel unanchored on failure.
+    local pre_old_entry=""
+    pre_old_entry="$(grub_entry_for "$OLD_KERNEL" || true)"
+    if ! command -v grub-set-default >/dev/null || [ -z "$pre_old_entry" ] \
+       || ! grub_set_default_verified "$pre_old_entry"; then
+      cp -a "$GRUB_BAK" /etc/default/grub
+      die "cannot pin grub default to old kernel $OLD_KERNEL (not in /boot/grub/grub.cfg?); aborted BEFORE install, nothing changed."
+    fi
+    log "grub: saved default pinned to old kernel $OLD_KERNEL (rollback anchor)"
   fi
   INSTALL_PKG="$pkg"
   trap rollback_hint ERR
@@ -511,7 +525,7 @@ cmd_install() {
     # back into the new kernel forever.
     if ! command -v grub-set-default >/dev/null || [ -z "$old_entry" ] \
        || ! grub_set_default_verified "$old_entry"; then
-      die "cannot pin saved grub default to old kernel $OLD_KERNEL; refusing to arm trial boot (new kernel $kver is installed but not the default; reboot stays on $OLD_KERNEL)"
+      die "cannot re-pin saved grub default to old kernel $OLD_KERNEL after install; trial boot NOT armed. Do NOT reboot until saved default is verified (grub-editenv list) or pick $OLD_KERNEL manually in the grub menu."
     fi
   fi
   if command -v grub-reboot >/dev/null && [ -n "$new_entry" ]; then
@@ -1196,7 +1210,7 @@ usage() {
 nep-kernel installer + TCP Brutal auto-tune (Debian amd64, virtio VPS)
 
 One-click menu:
-  bash <(curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh?$(date +%s)")
+  curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh" | sudo bash
   # installs /usr/local/sbin/nep-kernel and opens the menu; later: sudo nep-kernel
 
 Usage:

@@ -9,7 +9,7 @@
 # Env overrides:
 #   SRC_TARBALL   linux-source tarball (default /usr/src/linux-source-6.12.tar.xz)
 #   WORK          build directory       (default ./build-work)
-#   LOCALVERSION  kernel localversion   (default -nep2)
+#   LOCALVERSION  kernel localversion   (default -nep3)
 #   KCFLAGS       extra C flags         (default "-O3 -mtune=znver3")
 #   JOBS          parallel jobs         (default nproc)
 set -euo pipefail
@@ -18,7 +18,7 @@ REPO="$PWD"
 
 SRC_TARBALL="${SRC_TARBALL:-/usr/src/linux-source-6.12.tar.xz}"
 WORK="${WORK:-$REPO/build-work}"
-LOCALVERSION="${LOCALVERSION:--nep2}"
+LOCALVERSION="${LOCALVERSION:--nep3}"
 KCFLAGS="${KCFLAGS:--O3 -mtune=znver3}"
 JOBS="${JOBS:-$(nproc)}"
 export KCFLAGS
@@ -43,7 +43,7 @@ if [ ! -f .nep-patched ]; then
   echo "Applying BBRv3 patches (patches/bbr3/)..."
   for p in "$REPO"/patches/bbr3/*.patch; do
     echo "  $(basename "$p")"
-    patch -p1 --forward --batch < "$p"
+    patch -p1 --forward --batch --fuzz=0 < "$p"
   done
   if find . -name '*.rej' -print -quit | grep -q .; then
     echo "ERROR: patch rejects present:" >&2
@@ -67,7 +67,7 @@ make olddefconfig
 
 # --- assertions: v2 features must survive olddefconfig ---
 fail=0
-for want in CONFIG_TCP_CONG_BRUTAL=y CONFIG_TCP_CONG_BBR=y CONFIG_VFAT_FS=m CONFIG_KEYBOARD_ATKBD=y CONFIG_E1000=m CONFIG_BLK_DEV_NVME=m CONFIG_XFS_FS=m CONFIG_MD=y CONFIG_BLK_DEV_DM=m CONFIG_DM_CRYPT=m; do
+for want in CONFIG_TCP_CONG_BRUTAL=y CONFIG_TCP_CONG_BBR=y CONFIG_VFAT_FS=m CONFIG_KEYBOARD_ATKBD=y CONFIG_E1000=m CONFIG_E1000E=m CONFIG_8139TOO=m CONFIG_8139CP=m CONFIG_SATA_AHCI=m CONFIG_ATA_PIIX=m CONFIG_MOUSE_PS2=m CONFIG_BTRFS_FS=m CONFIG_BLK_DEV_NVME=m CONFIG_XFS_FS=m CONFIG_MD=y CONFIG_BLK_DEV_DM=m CONFIG_DM_CRYPT=m CONFIG_SCSI_VIRTIO=y CONFIG_BLK_DEV_SD=y CONFIG_VIRTIO_BLK=y CONFIG_VIRTIO_NET=y CONFIG_EXT4_FS=y CONFIG_TUN=y CONFIG_NET_SCH_FQ=y CONFIG_NF_TABLES=y CONFIG_OVERLAY_FS=y 'CONFIG_DEFAULT_TCP_CONG="bbr"'; do
   if ! grep -qx "$want" .config; then
     echo "ERROR: $want missing after olddefconfig (got: $(grep -E "^#? ?${want%%=*}[= ]" .config || echo 'not present'))" >&2
     fail=1
@@ -82,7 +82,7 @@ echo "Config OK: $(grep -E '^CONFIG_TCP_CONG_(BBR|BRUTAL)=' .config | tr '\n' ' 
 # --- build deb ---
 unset LOCALVERSION
 rm -f ../*.deb ../SHA256SUMS
-make -j"$JOBS" bindeb-pkg KDEB_PKGVERSION="$(make -s kernelversion)-1"
+make -j"$JOBS" bindeb-pkg KDEB_PKGVERSION="${KDEB_PKGVERSION:-$(make -s kernelversion)-1}"
 
 cd ..
 # Keep only the image deb: bindeb-pkg also emits headers/libc-dev, and a

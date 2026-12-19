@@ -4,7 +4,7 @@
 
 基于 Debian 官方 6.12 内核，集成 BBRv3 补丁集与 TCP Brutal 拥塞控制，
 专为 sing-box / mihomo / xray 落地场景调校。精简配置，内核包约 21MB，
-跟随 Debian 安全更新重编发布，不依赖任何第三方源。
+Debian 安全更新后由维护者重编发布（不定期），不依赖任何第三方源。
 
 ## 为什么用它
 
@@ -17,15 +17,16 @@
   常见网卡（virtio / e1000 / 8139）、磁盘（virtio / SATA / NVMe）、
   文件系统（ext4 / xfs / btrfs）、MD/DM、键盘等保险模块，
   换商家、进 VNC 应急都不抓瞎。
-- **装坏自动回滚**：试启动机制，装完首次启动失败自动退回旧内核，
-  不失联。旧内核始终保留在 GRUB 菜单里。
-- **自动测速配 Brutal**：菜单内置测速，按实测带宽 × 0.9
+- **装坏可回滚**：试启动机制，panic 类失败自动退回旧内核；
+  卡死（emergency mode 等）用面板硬重启，试启动项一次性、
+  旧内核锚定为默认，不会死循环。旧内核始终保留在 GRUB 菜单里。
+- **自动测速配 Brutal**：菜单内置测速，按实测带宽 × 0.9~0.95
   生成 sing-box 配置片段，不用手算参数。
 
 ## 一键安装
 
 ```bash
-bash <(curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh?$(date +%s)")
+curl -q -fsSL "https://raw.githubusercontent.com/MechanicF/nep-kernel/main/get.sh" | sudo bash
 sudo nep-kernel
 ```
 
@@ -33,6 +34,11 @@ sudo nep-kernel
 安装时从 GitHub Releases 下载内核 deb 并自动校验 sha256。
 
 没装 curl 的新机器先跑：`apt update -y && apt install curl -y`
+
+国内下载慢/失败时走离线路径：本机浏览器从
+[Releases](https://github.com/MechanicF/nep-kernel/releases/latest)
+下载 `.deb` 和 `.deb.sha256`，scp 到服务器后
+`sudo nep-kernel install ./linux-image-*-nep3_*_amd64.deb`（同名 sha256 自动校验）。
 
 ## 适用范围
 
@@ -67,7 +73,8 @@ cd nep-kernel
 
 - 更新：`sudo nep-kernel` 菜单选更新，或等新 Release 后重跑安装
 - 回滚：GRUB 菜单选旧内核启动即可；试启动失败会自动回滚
-- 卸载：装回官方内核（`apt install linux-image-amd64`）并设为默认
+- 卸载：装回官方内核并设为默认，`dpkg --purge linux-image-<nep版本>`，
+  再还原 grub 配置（备份在 `/etc/nep-kernel/grub.bak.*`）后 `update-grub`
 
 ## 免责声明
 
