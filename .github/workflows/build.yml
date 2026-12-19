@@ -2,6 +2,8 @@ name: Build nep-kernel
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * 1'  # weekly Mon 03:23 UTC, follow Debian security updates
   push:
     branches: [main]
     paths: ['.github/workflows/build.yml']
@@ -53,7 +55,22 @@ jobs:
           mkdir -p /tmp/lsrc && dpkg-deb -x /tmp/linux-source.deb /tmp/lsrc
           ls -lh /tmp/lsrc/usr/src/
 
+      - name: Skip if this version already released (scheduled runs)
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -oE '6\.12\.[0-9]+' /tmp/linux-source.meta | head -1)
+          TAG="v$VER-nep3"
+          if [ "${{ github.event_name }}" = "schedule" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG already released, skipping build"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build kernel deb (config-nep2 + BBRv3 + TCP Brutal)
+        if: steps.check.outputs.skip != 'true'
         run: |
           export SRC_TARBALL=/tmp/lsrc/usr/src/linux-source-6.12.tar.xz
           export LOCALVERSION=-nep3
@@ -61,6 +78,7 @@ jobs:
           ./build.sh
 
       - name: Verify deb config (Brutal/BBR/HTB) and checksums
+        if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
           cd build-work
@@ -79,6 +97,7 @@ jobs:
           ls /tmp/verify/boot/vmlinuz-*-nep3
 
       - name: Upload deb artifact
+        if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: nep-kernel-deb
@@ -89,6 +108,7 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release with deb
+        if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
