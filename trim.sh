@@ -69,7 +69,9 @@ $S --enable INPUT_KEYBOARD --enable KEYBOARD_ATKBD --enable INPUT_MOUSE --module
 $S --enable NET_VENDOR_INTEL --module E1000 --module E1000E
 $S --enable NET_VENDOR_REALTEK --module 8139TOO --module 8139CP
 $S --module ATA --module SATA_AHCI --module ATA_PIIX --module BLK_DEV_NVME
-$S --module XFS_FS --module BTRFS_FS --module MD --module BLK_DEV_DM --module DM_CRYPT
+# MD is a bool menu switch: =m is invalid and olddefconfig drops it,
+# taking BLK_DEV_DM/DM_CRYPT with it (Actions run #3 failure 2026-12-19).
+$S --module XFS_FS --module BTRFS_FS --enable MD --module BLK_DEV_DM --module DM_CRYPT
 $S --module IPV6_SIT --module NET_IPIP --module NET_IPGRE
 $S --module BLK_DEV_LOOP
 $S --module FUSE_FS

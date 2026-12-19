@@ -2208,7 +2208,7 @@ CONFIG_SCSI_VIRTIO=y
 # end of SCSI device support
 
 CONFIG_ATA=m
-CONFIG_MD=m
+CONFIG_MD=y
 # CONFIG_TARGET_CORE is not set
 # CONFIG_FUSION is not set
 
