@@ -26,7 +26,7 @@ command -v curl >/dev/null || { echo "[nep-kernel] ERROR: curl not found" >&2; e
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 echo "[nep-kernel] downloading $URL" >&2
-curl -q -fsSL --retry 3 -o "$tmp" "$URL"
+curl -q -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-all-errors -o "$tmp" "$URL"
 # Refuse to install anything that is not recognizably our script and does
 # not parse: a truncated/HTML error page must never become a root command.
 head -1 "$tmp" | grep -qx '#!/bin/bash' \

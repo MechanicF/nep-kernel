@@ -921,7 +921,15 @@ verify_brutal_socket() { # up_mbps: prove per-socket brutal + params work
 import os, socket, struct
 TCP_CONGESTION, TCP_BRUTAL_PARAMS, TCP_BRUTAL_VERSION = 13, 23301, 23302
 rate = int(os.environ["UP"]) * 1000000 // 8  # bytes/s
-s = socket.create_connection(("1.1.1.1", 443), timeout=10)
+s = None
+for host in ("speed.cloudflare.com", "github.com", "1.1.1.1"):
+    try:
+        s = socket.create_connection((host, 443), timeout=8)
+        break
+    except OSError:
+        continue
+if s is None:
+    raise SystemExit("no verify target reachable")
 s.setsockopt(socket.IPPROTO_TCP, TCP_CONGESTION, b"brutal")
 s.setsockopt(socket.IPPROTO_TCP, TCP_BRUTAL_PARAMS, struct.pack("<QI", rate, 15))
 raw = s.getsockopt(socket.IPPROTO_TCP, TCP_BRUTAL_VERSION, 16)
