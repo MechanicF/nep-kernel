@@ -30,7 +30,8 @@ jobs:
           set -euo pipefail
           # Resolve the current version from the trixie Packages index
           # instead of hardcoding one (index may list several; take highest).
-          curl -fsSL https://deb.debian.org/debian/dists/trixie/main/binary-amd64/Packages.gz \
+          { curl -fsSL https://deb.debian.org/debian/dists/trixie/main/binary-amd64/Packages.gz; \
+            curl -fsSL https://deb.debian.org/debian-security/dists/trixie-security/main/binary-amd64/Packages.gz; } \
             | gzip -dc \
             | awk 'BEGIN{RS="";FS="\n"} {
                 pkg=""; ver=""; fn=""; sha=""
@@ -47,7 +48,8 @@ jobs:
           echo "linux-source-6.12 version: $VERSION"
           echo "file: $FILENAME"
           test -n "$VERSION" && test -n "$FILENAME" && test -n "$SHA256"
-          curl -fsSL -o /tmp/linux-source.deb "https://deb.debian.org/debian/$FILENAME"
+          curl -fsSL -o /tmp/linux-source.deb "https://deb.debian.org/debian/$FILENAME" \
+            || curl -fsSL -o /tmp/linux-source.deb "https://deb.debian.org/debian-security/$FILENAME"
           echo "$SHA256  /tmp/linux-source.deb" | sha256sum -c -
           mkdir -p /tmp/lsrc && dpkg-deb -x /tmp/linux-source.deb /tmp/lsrc
           ls -lh /tmp/lsrc/usr/src/
